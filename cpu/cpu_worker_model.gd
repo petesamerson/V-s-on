@@ -420,6 +420,32 @@ class DataBoard extends RefCounted:
 					return piece
 
 		return null
+	
+	func center_influence(position: Vector2i, moves: Array[Vector2i]) -> float:
+		var score := 0.0
+
+		if position == board_center:
+			score += 24.0
+		elif _center_distance(position) == 1:
+			score += 12.0
+
+		var ring_cells := 0
+		var reaches_center := false
+		for cell in moves:
+			if cell == board_center:
+				reaches_center = true
+			elif _center_distance(cell) == 1:
+				ring_cells += 1
+
+		if reaches_center:
+			score += 22.0
+		score += 5.0 * float(mini(ring_cells, 3))
+		return score
+
+
+	func _center_distance(cell: Vector2i) -> int:
+		var delta := offset_to_cube(cell) - offset_to_cube(board_center)
+		return maxi(absi(delta.x), maxi(absi(delta.y), absi(delta.z)))
 
 	func cached_hex_line(a: Vector2i, b: Vector2i) -> Array[Vector2i]:
 		var key := Vector4i(a.x, a.y, b.x, b.y)

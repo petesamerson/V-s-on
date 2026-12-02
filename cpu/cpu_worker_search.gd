@@ -721,6 +721,10 @@ func _move_priority(action: Dictionary) -> float:
 	var scout_weight: float = (
 		5.0 / (1.0 + value * 0.75)
 	)
+	if piece is Model.DataTowerRotatePiece:
+		scout_weight = 5.0
+	elif piece is Model.DataHopPiece:
+		scout_weight = 1.5
 
 	for cell in vision:
 		if not simulation.hasCellInVision(
@@ -800,6 +804,8 @@ func _legacy_preference(action: Dictionary) -> float:
 	)
 
 	var promotion_bonus := float(original.get("promotion_bonus", 0.0))
+	var spawn_bonus := float(original.get("spawn_bonus", 0.0))
+	var reinforcement_bonus := float(original.get("reinforcement_bonus", 0.0))
 	var development_bonus := float(original.get("development_bonus", 0.0))
 	var early_eye_move_penalty := float(original.get("early_eye_move_penalty", 0.0))
 	var base_score := (
@@ -807,6 +813,8 @@ func _legacy_preference(action: Dictionary) -> float:
 		+ reversal_penalty
 		- promotion_bonus
 		- development_bonus
+		- reinforcement_bonus
+		- spawn_bonus
 		+ early_eye_move_penalty
 	)
 
@@ -817,6 +825,8 @@ func _legacy_preference(action: Dictionary) -> float:
 		- reversal_penalty
 		+ promotion_bonus
 		+ development_bonus
+		+ reinforcement_bonus
+		+ spawn_bonus
 		- early_eye_move_penalty
 	)
 
@@ -1319,7 +1329,8 @@ func _prefer_core_safe_actions(
 
 func _can_recapture(
 	attacker: Model.DataPiece,
-	target: Model.DataPiece
+	target: Model.DataPiece,
+	active_defenders: Variant = null
 ) -> bool:
 	var defending_side: int = target.owned_player
 	var destination := target.get_cur_pos()
@@ -1359,7 +1370,12 @@ func _can_recapture(
 
 			if moves.has(destination):
 				can_recapture = true
-				break
+
+				if active_defenders == null:
+					break
+
+				if not defender is Model.DataCorePiece:
+					active_defenders[defender.get_instance_id()] = true
 
 	_pop(action, undo)
 
@@ -1369,6 +1385,11 @@ func _can_recapture(
 func _tactical_score() -> float:
 	var saved_player: int = simulation.current_player
 	var total: float = 0.0
+
+	var active_by_side := {
+		cpu_player: {},
+		enemy_player: {},
+	}
 
 	for side in [cpu_player, enemy_player]:
 		simulation.current_player = side
@@ -1389,6 +1410,12 @@ func _tactical_score() -> float:
 
 			var attacker := node as Model.DataPiece
 			var moves: Array[Vector2i] = _moves(attacker)
+			if not attacker is Model.DataCorePiece:
+				total += sign_value * simulation.center_influence(
+					attacker.get_cur_pos(), moves
+				)
+
+			var contests_center := false
 			var profitable_targets: Array[float] = []
 
 			var targets: Array = (
@@ -1408,10 +1435,21 @@ func _tactical_score() -> float:
 
 				if not moves.has(target.get_cur_pos()):
 					continue
+
+				var target_delta := (
+					Model.DataBoard.offset_to_cube(target.get_cur_pos())
+					- Model.DataBoard.offset_to_cube(simulation.board_center)
+				)
+				if maxi(absi(target_delta.x), maxi(absi(target_delta.y), absi(target_delta.z))) <= 1:
+					contests_center = true	
+
 				var gain: float = _exchange_value(target)
 				var attacker_cost: float = _exchange_value(attacker)
 
-				if _can_recapture(attacker, target):
+				if not attacker is Model.DataCorePiece:
+					active_by_side[side][attacker.get_instance_id()] = true
+
+				if _can_recapture(attacker, target, active_by_side[opponent]):
 					gain -= attacker_cost
 
 
@@ -1429,6 +1467,9 @@ func _tactical_score() -> float:
 
 				if gain > 0.0:
 					profitable_targets.append(gain)
+
+			if contests_center and not attacker is Model.DataCorePiece:
+				total += sign_value * 18.0
 
 			if profitable_targets.size() >= 2:
 				profitable_targets.sort()
@@ -1467,6 +1508,11 @@ func _tactical_score() -> float:
 			* minf(side_score, 4000.0)
 			* threat_weight
 		)
+
+	var own_active: Dictionary = active_by_side[cpu_player]
+	var enemy_active: Dictionary = active_by_side[enemy_player]
+	total += 24.0 * float(own_active.size() - enemy_active.size())
+	
 	simulation.current_player = saved_player
 	return total
 
@@ -1537,10 +1583,6 @@ func _scouting_score() -> float:
 				break
 
 		var threatened: bool = simulation.is_piece_under_attack(piece)
-		if piece is Model.DataTowerRotatePiece and not threatened:
-			for cell in piece.cur_vision:
-				if simulation.cell_in_board(cell):
-					safe_sentry_vision[cell] = true
 		var reward_factor: float = 1.0
 		if not supported:
 			reward_factor = 0.45
@@ -1552,9 +1594,13 @@ func _scouting_score() -> float:
 				continue
 
 			unknown_cells += 1
-			var reward: float = (
-				8.0 / (1.0 + value * 0.75)
-			) * reward_factor
+
+			var reward := (8.0 / (1.0 + value * 0.75)) * reward_factor
+
+			if piece is Model.DataTowerRotatePiece and not threatened:
+				safe_sentry_vision[cell] = true
+			elif piece is Model.DataHopPiece:
+				reward = 1.5 * reward_factor
 
 			# Count shared discoveries once, using the best scout.
 			cheapest_revealer[cell] = maxf(
@@ -1567,8 +1613,12 @@ func _scouting_score() -> float:
 				float(unknown_cells) / 12.0, 1.0
 			)
 
+			var risk_value := value
+			if piece is Model.DataTowerRotatePiece and not threatened and supported:
+				risk_value = 1.0
+
 			risk_penalty += (
-				uncertainty * value * value
+				uncertainty * risk_value * risk_value
 				* (1.0 if supported else 3.0)
 			)
 

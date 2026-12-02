@@ -69,6 +69,37 @@ func setup(game_board: Board) -> void:
 	rng.randomize()
 	board = game_board
 
+func choose_safe_revive_flake(
+	preferred: Piece,
+	claim_cells: Array[Vector2i]
+) -> Piece:
+	var job := WorkerJob.new()
+	job.prepare(self)
+
+	var model = job.engine.board
+	var opponent := 3 - player_number
+	model.current_player = opponent
+	model.refresh_vision()
+	model.regenerate_all_piece_moves(opponent, true)
+
+	var chosen: Piece = null
+	for ally: Piece in board.player_pieces[player_number - 1]:
+		if not ally is HopPiece:
+			continue
+
+		var cell := ally.get_cur_pos()
+		if not claim_cells.has(cell):
+			continue
+		if job.engine.is_move_threatened(cell):
+			continue
+
+		if chosen == null or ally == preferred:
+			chosen = ally
+		if ally == preferred:
+			break
+
+	model.dispose()
+	return chosen
 
 const WorkerJob = preload("res://cpu/cpu_worker_job.gd")
 var _cpu_thread: Thread
@@ -269,6 +300,26 @@ func take_turn() -> void:
 		return
 	if _cpu_thread != null:
 		return
+	if (
+		board._promotion_enabled()
+		and not board.use_legacy_promotions
+		and board.promotion_turns_remaining == 0
+	):
+		var preferred: Piece = null
+		for ally: Piece in board.player_pieces[player_number - 1]:
+			if board._can_revive_now(ally):
+				preferred = ally
+				break
+
+		if preferred != null:
+			var claim_cells := board.get_surrounding_cells(board.board_center)
+			claim_cells.append(board.board_center)
+			var safe_flake := choose_safe_revive_flake(preferred, claim_cells)
+
+			if safe_flake != null:
+				if await board._spend_move_on_revive(safe_flake):
+					return
+
 	var job := WorkerJob.new()
 	job.prepare(self)
 

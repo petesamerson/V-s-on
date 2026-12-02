@@ -184,6 +184,20 @@ func take_turn() -> void:
 
 	var visible_enemy_core := find_visible_core(enemy_player)
 
+	var search_spawn: Dictionary = {}
+	if difficulty >= 4:
+		search_spawn = spawn_knowledge.select_search_spawn(board, player_number)
+
+	var scout_leader: Model.DataHopPiece = null
+	var leader_needs_support := false
+
+	if not search_spawn.is_empty() and visible_enemy_core == null:
+		scout_leader = _leading_flake(search_spawn["center"])
+		if scout_leader != null:
+			leader_needs_support = not _has_combat_vision(
+				scout_leader.get_cur_pos()
+			)
+
 	var own_core := find_core(player_number)
 	var core_under_attack := (
 		own_core != null
@@ -208,6 +222,21 @@ func take_turn() -> void:
 
 	var non_core_pieces_left := count_non_core_pieces()
 
+	var fight_in_progress := false
+	if not search_spawn.is_empty() and visible_enemy_core == null:
+		for enemy: Model.DataPiece in board.player_pieces[enemy_player - 1]:
+			var enemy_cell := enemy.get_cur_pos()
+			if not board.hasCellInVision(player_number, enemy_cell):
+				continue
+			if is_move_threatened_by_our_side(enemy_cell):
+				fight_in_progress = true
+				break
+
+		if not fight_in_progress:
+			for ally: Model.DataPiece in board.player_pieces[player_number - 1]:
+				if is_move_threatened(ally.get_cur_pos()):
+					fight_in_progress = true
+					break
 	var actions: Array[Dictionary] = []
 
 	for node in board.player_pieces[player_number - 1]:
@@ -271,7 +300,26 @@ func take_turn() -> void:
 					var target: Model.DataPiece = null
 					if board.hasCellInVision(player_number, destination):
 						target = board.get_enemy_piece_at_cell(destination, enemy_player)
-					if not target is Model.DataEyePiece:
+
+					var safe_capture := (
+						target != null
+						and not is_move_threatened(destination)
+					)
+					var gains_safe_shot := false
+					if not is_move_threatened(destination):
+						var shots_after := get_moves_from_position(piece, destination)
+						for enemy: Model.DataPiece in board.player_pieces[enemy_player - 1]:
+							var cell := enemy.get_cur_pos()
+							if not board.hasCellInVision(player_number, cell):
+								continue
+							if shots_after.has(cell) and not piece.cur_moves.has(cell):
+								gains_safe_shot = true
+								break
+					if (
+						not target is Model.DataEyePiece
+						and not safe_capture
+						and not is_running_away(piece, destination)
+					):
 						early_eye_move_penalty = 2500.0
 
 			move_score -= early_eye_move_penalty
@@ -291,6 +339,30 @@ func take_turn() -> void:
 			move_score -= reversal_penalty
 
 			move_score += rng.randf_range(-randomness, randomness)
+			var spawn_bonus := 0.0
+			if (
+				not search_spawn.is_empty()
+				and visible_enemy_core == null
+				and not core_under_attack
+				and not unprotected_danger
+			):
+				spawn_bonus = _spawn_route_bonus(
+					piece,
+					destination,
+					search_spawn["center"],
+					scout_leader,
+					leader_needs_support
+				)
+				if fight_in_progress:
+					spawn_bonus *= 0.2
+				move_score += spawn_bonus
+
+			var reinforcement_bonus := 0.0
+			if not core_under_attack and not unprotected_danger:
+				reinforcement_bonus = _trihex_reinforcement_bonus(
+					piece, destination, enemy_player
+				)
+				move_score += reinforcement_bonus
 
 			actions.append({
 				"piece": piece,
@@ -298,6 +370,8 @@ func take_turn() -> void:
 				"score": move_score,
 				"early_eye_move_penalty": early_eye_move_penalty,
 				"development_bonus": development_bonus,
+				"spawn_bonus": spawn_bonus,
+				"reinforcement_bonus": reinforcement_bonus,
 				"promotion_bonus": promotion_bonus,
 				"unprotected_danger": unprotected_danger,
 				"reversal_penalty": reversal_penalty,
@@ -471,7 +545,9 @@ func take_turn() -> void:
 				if float(action.get("development_bonus", 0.0)) > 0.0:
 					preferred_scout_actions.append(action)
 					continue
-
+				if float(action.get("spawn_bonus", 0.0)) > 0.0:
+					preferred_scout_actions.append(action)
+					continue	
 				if float(action["scout_score"]) <= 0.0:
 					continue
 
@@ -483,8 +559,11 @@ func take_turn() -> void:
 				):
 					preferred_scout_actions.append(action)
 
-			if not preferred_scout_actions.is_empty():
-				actions = preferred_scout_actions
+			for action in preferred_scout_actions:
+				var candidate := action["piece"] as Model.DataPiece
+				if candidate is Model.DataTowerRotatePiece:
+					if float(action["scout_score"]) > 0.0:
+						action["score"] = float(action["score"]) + 20.0
 
 	var best_score: float = -INF
 	for action in actions:
@@ -717,8 +796,9 @@ func _score_promotion_position(
 	)
 	var claim_bonus := 0.0
 
-	if claims_now and pickup_revives and not _has_revive_space(piece, destination):
-		return 0.0 if unprotected_danger else denial_bonus
+	if pickup_revives and piece is Model.DataHopPiece and lands_in_range:
+		if is_move_threatened(destination):
+			return -450.0 * revive_weight if claims_now else 0.0
 
 	if claims_now:
 		if unprotected_danger:
@@ -816,6 +896,47 @@ func _score_promotion_guard(
 	if piece is Model.DataCorePiece:
 		return 0.0
 
+	if pickup_revives:
+		var enemy_side := 3 - player_number
+		var target := board.get_enemy_piece_at_cell(destination, enemy_side)
+		if target == null or not board.hasCellInVision(player_number, destination):
+			return 0.0
+
+		var target_moves := target.cur_moves
+		if target is Model.DataTowerRotatePiece:
+			target_moves = target.cur_possible_rotate_moves
+
+		var best_bonus := 0.0
+		for ally: Model.DataPiece in board.player_pieces[player_number - 1]:
+			if not ally is Model.DataHopPiece:
+				continue
+
+			for cell: Vector2i in promotion_cells:
+				var already_there := ally.get_cur_pos() == cell
+				if not already_there and not ally.cur_moves.has(cell):
+					continue
+				if cell == destination or not target_moves.has(cell):
+					continue
+
+				var still_attacked := false
+				for enemy: Model.DataPiece in board.player_pieces[enemy_side - 1]:
+					if enemy == target:
+						continue
+					if not board.hasCellInVision(player_number, enemy.get_cur_pos()):
+						continue
+
+					var attacks := enemy.cur_moves
+					if enemy is Model.DataTowerRotatePiece:
+						attacks = enemy.cur_possible_rotate_moves
+					if attacks.has(cell):
+						still_attacked = true
+						break
+
+				if not still_attacked:
+					best_bonus = maxf(best_bonus, 320.0 if already_there else 220.0)
+
+		return best_bonus
+
 	var stationary_hops: Array[Vector2i] = []
 	for ally: Model.DataPiece in board.player_pieces[player_number - 1]:
 		if ally is Model.DataHopPiece and promotion_cells.has(ally.get_cur_pos()):
@@ -872,6 +993,7 @@ func is_move_threatened(destination: Vector2i) -> bool:
 			continue
 		if not board.hasCellInVision(player_number, enemy.get_cur_pos()):
 			continue
+
 		var enemy_moves: Array[Vector2i] = enemy.cur_moves
 		if enemy is Model.DataTowerRotatePiece:
 			enemy_moves = (enemy as Model.DataTowerRotatePiece).cur_possible_rotate_moves
@@ -879,6 +1001,12 @@ func is_move_threatened(destination: Vector2i) -> bool:
 		if enemy_moves.has(destination):
 			return true
 
+	return false
+
+func is_move_threatened_by_our_side(cell: Vector2i) -> bool:
+	for ally: Model.DataPiece in board.player_pieces[player_number - 1]:
+		if ally.cur_moves.has(cell):
+			return true
 	return false
 
 func is_unprotected_move(piece: Model.DataPiece, destination: Vector2i) -> bool:
@@ -1070,7 +1198,11 @@ func score_move(piece: Model.DataPiece, destination: Vector2i, core_under_attack
 		and support_before == 1
 	)
 
-	if protect_eyes_early and piece is Model.DataEyePiece:
+	if (
+		protect_eyes_early 
+		and piece is Model.DataEyePiece
+		and not is_running_away(piece, destination)
+	):
 		var distance_from_core := hex_distance(
 			old_position,
 			own_core.get_cur_pos()
@@ -1290,6 +1422,16 @@ func score_move(piece: Model.DataPiece, destination: Vector2i, core_under_attack
 			newly_seen_cells += 1
 
 	var scouting_factor := 1.0 / (1.0 + float(piece.piece_value) * 0.35)
+
+	if piece is Model.DataTowerRotatePiece:
+		if not is_move_threatened(destination):
+			scouting_factor = 2.0
+	elif piece is Model.DataHopPiece:
+		if not _has_attack_support(piece, destination):
+			scouting_factor = 0.0
+	elif piece is Model.DataEyePiece:
+		scouting_factor = 0.0
+
 	score += float(newly_seen_cells) * 2.5 * scouting_factor
 
 	for node in board.player_pieces[enemy_player - 1]:
@@ -1515,6 +1657,7 @@ func score_move(piece: Model.DataPiece, destination: Vector2i, core_under_attack
 		difficulty < 4
 		and total_captures < EARLY_GAME_CAPTURE_LIMIT
 		and piece is Model.DataHopPiece
+		and _has_attack_support(piece, destination)
 	):
 		var tower_lead := mini(
 			maxi(0, early_tower_move_count - early_hop_move_count),
@@ -1681,12 +1824,7 @@ func score_scouting_action(
 	)
 
 	if difficulty >= 4:
-		score += spawn_knowledge.score_move(
-			piece,
-			old_position,
-			destination,
-			board
-		)
+		score += spawn_knowledge.vision_bonus(vision) * cheap_scout
 
 	return score
 
@@ -1904,6 +2042,168 @@ func _terrain_landings(
 
 	return landings
 
+var _spawn_view_routes: Dictionary = {}
+
+
+func _view_route_remaining(
+	piece: Model.DataPiece,
+	destination: Vector2i,
+	target: Vector2i
+) -> int:
+	# These pieces have position-based vision and fixed movement patterns.
+	# Sentry vision also depends on its facing.
+	if not (
+		piece is Model.DataHopPiece
+		or piece is Model.DataTriangleOddPiece
+		or piece is Model.DataTriangleEvenPiece
+	):
+		return -1
+
+	var pattern := _route_pattern(piece)
+	var profile := "%s:%d" % [pattern, piece.move_range]
+	var key := "%s:%d:%d:%d" % [
+		profile, piece.vision_range, target.x, target.y
+	]
+
+	if not _spawn_view_routes.has(key):
+		if not _route_predecessors.has(profile):
+			_route_predecessors[profile] = _build_route_predecessors(
+				pattern, piece.move_range
+			)
+			_piece_route_distances[profile] = {}
+
+		var predecessors: Dictionary = _route_predecessors[profile]
+		var distances: Dictionary = {}
+		var frontier: Array[Vector2i] = []
+
+		for cell: Vector2i in board.board_tiles:
+			if not board.is_walkable_cell(cell):
+				continue
+			if hex_distance(cell, target) > piece.vision_range:
+				continue
+			if piece.get_potential_vision(cell).has(target):
+				distances[cell] = 0
+				frontier.append(cell)
+
+		var index := 0
+		while index < frontier.size():
+			var cell := frontier[index]
+			index += 1
+
+			for previous: Vector2i in predecessors.get(cell, []):
+				if distances.has(previous):
+					continue
+				distances[previous] = int(distances[cell]) + 1
+				frontier.append(previous)
+
+		_spawn_view_routes[key] = distances
+
+	var routes: Dictionary = _spawn_view_routes[key]
+	var origin := piece.get_cur_pos()
+	if not routes.has(destination):
+		return -1
+
+	var remaining := int(routes[destination])
+	if routes.has(origin) and remaining >= int(routes[origin]):
+		return -1
+
+	return remaining
+
+func _has_attack_support(piece: Model.DataPiece, cell: Vector2i) -> bool:
+	for ally: Model.DataPiece in board.player_pieces[piece.owned_player - 1]:
+		if ally == piece or ally is Model.DataCorePiece:
+			continue
+		if ally.cur_moves.has(cell):
+			return true
+
+	return false
+
+func _has_combat_vision(cell: Vector2i) -> bool:
+	for ally: Model.DataPiece in board.player_pieces[player_number - 1]:
+		if (
+			ally is Model.DataTriangleOddPiece
+			or ally is Model.DataTriangleEvenPiece
+			or ally is Model.DataTowerRotatePiece
+		):
+			if ally.cur_vision.has(cell):
+				return true
+	return false
+
+
+func _leading_flake(target: Vector2i) -> Model.DataHopPiece:
+	var leader: Model.DataHopPiece = null
+	var best_distance := 1_000_000
+
+	for ally: Model.DataPiece in board.player_pieces[player_number - 1]:
+		var flake := ally as Model.DataHopPiece
+		if flake == null:
+			continue
+
+		var distance := hex_distance(flake.get_cur_pos(), target)
+		if distance < best_distance:
+			best_distance = distance
+			leader = flake
+
+	return leader
+
+func _spawn_route_bonus(
+	piece: Model.DataPiece,
+	destination: Vector2i,
+	target: Vector2i,
+	leader: Model.DataHopPiece,
+	leader_needs_support: bool
+) -> float:
+	if piece is Model.DataHopPiece:
+		if not _has_attack_support(piece, destination):
+			return 0.0
+	var remaining := _view_route_remaining(piece, destination, target)
+	var bonus := 0.0
+
+	if remaining >= 0:
+		if piece is Model.DataHopPiece:
+			if remaining == 0:
+				bonus = 150.0
+			elif _has_combat_vision(destination):
+				bonus = 90.0
+			elif piece == leader and leader_needs_support:
+				bonus = 20.0
+			else:
+				# Let a cheap scout take the first step beyond friendly vision.
+				bonus = 65.0
+		else:
+			bonus = 105.0 if remaining == 0 else 45.0
+
+	var is_trihex := (
+		piece is Model.DataTriangleOddPiece
+		or piece is Model.DataTriangleEvenPiece
+	)
+	var center := board.board_center
+	var center_visible := board.hasCellInVision(player_number, center)
+	var center_remaining := -1
+
+	if not center_visible:
+		center_remaining = _view_route_remaining(piece, destination, center)
+		if center_remaining >= 0:
+			if piece is Model.DataHopPiece:
+				if remaining == 0 or center_remaining == 0:
+					bonus = maxf(bonus, 135.0)
+				elif piece != leader or not leader_needs_support:
+					bonus = maxf(bonus, 95.0)
+			elif is_trihex:
+				bonus = maxf(bonus, 85.0 if center_remaining == 0 else 55.0)
+
+	if is_trihex and leader_needs_support and leader != null:
+		var escort_remaining := _view_route_remaining(
+			piece, destination, leader.get_cur_pos()
+		)
+		if escort_remaining == 0:
+			# This move actually brings the scout into friendly combat vision.
+			bonus = maxf(bonus, 110.0)
+		elif escort_remaining > 0 and (remaining >= 0 or center_remaining >= 0):
+			# A setup move earns escort credit when it also advances an objective.
+			bonus = maxf(bonus, 75.0)
+
+	return bonus
 
 func _build_route_predecessors(pattern: String, move_range: int) -> Dictionary:
 	var predecessors: Dictionary = {}
@@ -1915,6 +2215,12 @@ func _build_route_predecessors(pattern: String, move_range: int) -> Dictionary:
 		for landing: Vector2i in _terrain_landings(origin, pattern, move_range):
 			if landing == origin or not board.is_walkable_cell(landing):
 				continue
+
+			if pattern == "odd" or pattern == "even":
+				if hex_distance(origin, landing) > 3:
+					continue
+				if not board.can_see_cell(origin, landing):
+					continue
 
 			# Record where a piece can move FROM to reach this landing.
 			# This preserves the Triangles' directional movement.
@@ -1980,6 +2286,45 @@ func _wall_route_progress(
 
 	return int(distances[origin]) - int(distances[destination])
 
+func _trihex_reinforcement_bonus(
+	piece: Model.DataPiece,
+	destination: Vector2i,
+	enemy_player: int
+) -> float:
+	if not (
+		piece is Model.DataTriangleOddPiece
+		or piece is Model.DataTriangleEvenPiece
+	):
+		return 0.0
+
+	var origin := piece.get_cur_pos()
+	var engaged_targets: Array[Vector2i] = []
+
+	for enemy: Model.DataPiece in board.player_pieces[enemy_player - 1]:
+		var target := enemy.get_cur_pos()
+		if not board.hasCellInVision(player_number, target):
+			continue
+
+		# This Trihex can already participate in a visible fight.
+		if piece.cur_moves.has(target):
+			return 0.0
+
+		var enemy_moves := enemy.cur_moves
+		if enemy is Model.DataTowerRotatePiece:
+			enemy_moves = (enemy as Model.DataTowerRotatePiece).cur_possible_rotate_moves
+
+		for ally: Model.DataPiece in board.player_pieces[player_number - 1]:
+			if ally == piece:
+				continue
+			if enemy_moves.has(ally.get_cur_pos()) or ally.cur_moves.has(target):
+				engaged_targets.append(target)
+				break
+
+	for target in engaged_targets:
+		if _wall_route_progress(piece, origin, destination, target) > 0:
+			return 10.0
+
+	return 0.0
 
 func rotate_towers_for_turn() -> void:
 	var enemy_player := 1 if player_number == 2 else 2

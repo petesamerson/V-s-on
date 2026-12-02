@@ -75,6 +75,9 @@ func _apply_graphics_settings() -> void:
 var cur_moves : Array[Vector2i] = []
 var selected = false
 var moving = false
+var scouted_by_opponent = false
+var earned_core_threat_points: bool = false
+var last_move_origin: Vector2i 
 var old_selected_tile_ids: Array[int] = []
 
 var cur_vision: Array[Vector2i] = []
@@ -387,6 +390,8 @@ func handle_move_input_event(event):
 			end_turn()
 
 func move_piece(move: Vector2i):
+	board.record_scoring_move(owned_player)
+	last_move_origin = board.local_to_map(position)
 	moving = true
 
 	var previous_position := position
@@ -438,6 +443,7 @@ func move_piece(move: Vector2i):
 			board.current_player - 1
 		] = get_instance_id()
 
+		board.score_capture(self, enemy_piece)
 		board.add_capture_feed_entry(self, enemy_piece)
 		board.remove_piece(enemy_piece)
 

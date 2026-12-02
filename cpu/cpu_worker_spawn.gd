@@ -6,6 +6,34 @@ var sightings: Dictionary = {}
 var forecast: Dictionary = {}
 var confidence: float = 1.0
 
+func select_search_spawn(board: Model.DataBoard, player: int) -> Dictionary:
+	var active: Dictionary = {}
+	var best: Dictionary = {}
+
+	for model in models:
+		var center: Vector2i = model["center"]
+
+		if board.hasCellInVision(player, center):
+			model["inspected"] = true
+			model["searching"] = false
+			continue
+
+		if model.get("inspected", false):
+			continue
+
+		if model.get("searching", false):
+			active = model
+
+		if best.is_empty() or float(model["weight"]) > float(best["weight"]):
+			best = model
+
+	if not active.is_empty():
+		return active
+
+	if not best.is_empty():
+		best["searching"] = true
+
+	return best
 
 func initialize(board: Model.DataBoard, player: int) -> void:
 	models.clear()
@@ -31,14 +59,17 @@ func initialize(board: Model.DataBoard, player: int) -> void:
 		return
 
 	var candidates: Array[int] = []
+	var spawn_count := centers.size()
 
-	if centers.size() == 2:
-		candidates.append(1 - own_index)
-	elif centers.size() == 6:
+	if spawn_count == 6:
 		for offset in [2, 3, 4]:
-			candidates.append((own_index + offset) % centers.size())
+			candidates.append((own_index + offset) % spawn_count)
+	elif spawn_count >= 2 and spawn_count <= 5:
+		for index in range(spawn_count):
+			if index != own_index:
+				candidates.append(index)
 	else:
-		push_error("Unsupported spawn count for CPU.")
+		push_error("Unsupported spawn count for CPU: %d" % spawn_count)
 		return
 
 	for index in candidates:

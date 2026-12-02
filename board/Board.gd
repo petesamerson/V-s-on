@@ -550,6 +550,16 @@ func display_winner(winner):
 		return
 
 	match_winner = winner
+	if not tutorial_mode:
+		var side := int(winner) - 1
+		var speed_bonus := 0
+		if speed_bonus_available:
+			speed_bonus = maxi(
+				0,
+				MAX_SPEED_BONUS - player_scoring_moves[side] * SPEED_PENALTY_PER_MOVE
+			)
+		player_scores[side] += WIN_POINTS + speed_bonus
+		_refresh_score_text()
 	_refresh_turn_label()
 	if not online_game and not tutorial_mode:
 		OfflineSave.clear_match()
@@ -637,16 +647,25 @@ func determine_winner() -> int:
 	
 	return winner
 
-func update_core_text(numberCanSeeCore : int = -1):
-	# var viewport_size = get_viewport().get_visible_rect().size
-	# core_label.position.x  5
-	# core_label.position.y = 5
+func update_core_text(numberCanSeeCore: int = -1) -> void:
+	if numberCanSeeCore >= 0:
+		displayed_core_count = numberCanSeeCore
 
-	if(numberCanSeeCore != -1):
-		var raw_message = "Core Seen By " +  str(numberCanSeeCore) +  " Pieces"
-		core_label.text = "[outline_size=10][outline_color=black][b][color=white]%s[/color][/b]" % raw_message
-
+	_refresh_score_text()
 	update_mobile_scale()
+
+
+func _refresh_score_text() -> void:
+	var message := "Core Seen By %d Pieces" % displayed_core_count
+
+	if not tutorial_mode:
+		var viewer := get_viewer_player()
+		message += "\nScore: %d" % player_scores[viewer - 1]
+
+	core_label.text = (
+		"[outline_size=10][outline_color=black][b][color=white]%s"
+		+ "[/color][/b][/outline_color][/outline_size]"
+	) % message
 
 
 # Called every frame. 'delta' is the elapsed time since the previous frame.
@@ -657,6 +676,8 @@ func _process(delta: float) -> void:
 	timer += delta
 	if timer >= interval:
 		timer = 0.0
+
+	_refresh_revive_action_icon()
 	_update_cpu_feedback(delta)
 		# animate_board()
 
@@ -732,6 +753,10 @@ func spawn_all_pieces():
 	update_all_piece_vision()
 	move_camera_to_core()
 	game_setup_complete = true
+
+	if not tutorial_mode:
+		score_discoveries()
+
 	update_core_power()
 	board_effects.play_setup()
 	save_offline_checkpoint()
@@ -885,10 +910,68 @@ var piece_rotations := {
 
 var promotion_turns_remaining := PROMOTION_FIRST_TURN - 1
 var promotion_pending := false
+var revive_icons: Dictionary[Vector2i, Sprite2D] = {}
 var promotion_marker: Sprite2D
 var promotion_has_been_claimed := false
 var promotion_countdown_label: Label
 var promotion_highlight_layer: TileMapLayer
+
+func _can_revive_now(flake: Piece) -> bool:
+	if not game_setup_complete or match_winner != 0 or promotion_pending:
+		return false
+	if not _promotion_enabled() or use_legacy_promotions:
+		return false
+	if promotion_turns_remaining != 0 or not is_instance_valid(flake):
+		return false
+	if not flake is HopPiece or flake.owned_player != current_player:
+		return false
+
+	var cell := flake.get_cur_pos()
+	if cell != board_center and not get_surrounding_cells(board_center).has(cell):
+		return false
+
+	var reserve: Dictionary = revive_reserves[current_player - 1]
+	for kind: String in PROMOTION_CHOICES:
+		if kind != "HopPiece.gd" and int(reserve.get(kind, 0)) > 0:
+			return true
+	return false
+
+
+func _refresh_revive_action_icon() -> void:
+	var eligible_cells: Array[Vector2i] = []
+
+	if (
+		game_setup_complete
+		and promotion_turns_remaining == 0
+		and not cpu_turn_in_progress
+		and not turn_menu.visible
+		and not settings_cover.visible
+	):
+		for flake: Piece in player_pieces[current_player - 1]:
+			if not _can_revive_now(flake) or not flake.can_control_piece():
+				continue
+
+			var cell := flake.get_cur_pos()
+			eligible_cells.append(cell)
+			if revive_icons.has(cell):
+				continue
+
+			var icon := Sprite2D.new()
+			icon.texture = UPGRADE_TEXTURE
+			icon.position = map_to_local(cell)
+			icon.z_index = 7
+			add_child(icon)
+			revive_icons[cell] = icon
+
+			var size := UPGRADE_TEXTURE.get_size()
+			_animate_board_icon(icon, 40.0 / maxf(size.x, size.y))
+
+	for cell: Vector2i in revive_icons.keys():
+		if not eligible_cells.has(cell):
+			var icon := revive_icons[cell]
+			revive_icons.erase(cell)
+			icon.hide()
+			icon.queue_free()
 
 func _promotion_enabled() -> bool:
 	return not tutorial_mode and not online_game
@@ -910,7 +993,6 @@ func _refresh_promotion_marker() -> void:
 		promotion_marker.scale = Vector2.ONE * (100.0 / longest_side)
 		add_child(promotion_marker)
 
-	promotion_marker.visible = promotion_turns_remaining == 0
 	_refresh_promotion_display()
 
 func _refresh_promotion_display() -> void:
@@ -933,7 +1015,6 @@ func _refresh_promotion_display() -> void:
 		stat_container.add_child(promotion_countdown_label)
 		stat_container.move_child(promotion_countdown_label, 1)
 		UITextScale.apply(promotion_countdown_label, mobile_text_scale())
-
 	if promotion_highlight_layer == null:
 		promotion_highlight_layer = create_highlight_layer(
 			"PromotionClaimTiles", Color.WHITE
@@ -954,22 +1035,39 @@ func _refresh_promotion_display() -> void:
 			_pickup_name(), verb, remaining, unit
 		]
 
+	_refresh_promotion_tiles()
+
+func _refresh_promotion_tiles() -> void:
+	if not is_instance_valid(promotion_highlight_layer):
+		return
+
+	var active := promotion_turns_remaining == 0
+	var warning := promotion_turns_remaining >= 1 and promotion_turns_remaining <= 3
+
 	promotion_highlight_layer.clear()
+	promotion_highlight_layer.visible = active or warning
 
-	if pickup_active or warning_active:
-		if is_walkable_cell(board_center):
+	var visible_core_cells: Array[Vector2i] = []
+	for side in player_pieces:
+		for piece: Piece in side:
+			if piece is CorePiece and piece.is_visible_in_tree():
+				visible_core_cells.append(piece.get_cur_pos())
+
+	if is_instance_valid(promotion_marker):
+		promotion_marker.visible = active and not visible_core_cells.has(board_center)
+
+	if not active and not warning:
+		return
+
+	var cells: Array[Vector2i] = [board_center]
+	if active:
+		cells.append_array(get_surrounding_cells(board_center))
+
+	for cell in cells:
+		if is_walkable_cell(cell) and not visible_core_cells.has(cell):
 			promotion_highlight_layer.set_cell(
-				board_center, white_fill_source_id, Vector2i.ZERO
+				cell, white_fill_source_id, Vector2i.ZERO
 			)
-
-	if pickup_active:
-		for cell in get_surrounding_cells(board_center):
-			if is_walkable_cell(cell):
-				promotion_highlight_layer.set_cell(
-					cell, white_fill_source_id, Vector2i.ZERO
-				)
-
-	promotion_highlight_layer.visible = pickup_active or warning_active
 
 func _choose_promotion_source(
 	owner: int,
@@ -1059,8 +1157,8 @@ func _resolve_promotion(moved_piece: Piece) -> Piece:
 	if claimants.is_empty():
 		return moved_piece
 
-	if not use_legacy_promotions:
-		return await _resolve_revives(claimants, claim_cells, moved_piece)
+	# if not use_legacy_promotions:
+	# 	return await _resolve_revives(claimants, claim_cells, moved_piece)
 
 	promotion_pending = true
 	promotion_has_been_claimed = true
@@ -1191,6 +1289,8 @@ func _replace_promoted_piece(old_piece: Piece, kind: String) -> Piece:
 	var old_id := old_piece.get_instance_id()
 
 	replacement.owned_player = owner
+	replacement.scouted_by_opponent = old_piece.scouted_by_opponent
+	replacement.earned_core_threat_points = old_piece.earned_core_threat_points
 	var piece_index: int = player_pieces[side].find(old_piece)
 	player_pieces[side][piece_index] = replacement
 
@@ -1354,69 +1454,56 @@ func _refresh_capture_row_for_revives(owner: int) -> void:
 		if icon.visible:
 			remaining_by_name[icon.tooltip_text] = count - 1
 		
-func _resolve_revives(
-	claimants: Array[Piece],
-	claim_cells: Array[Vector2i],
-	moved_piece: Piece
-) -> Piece:
+
+func _spend_move_on_revive(flake: Piece) -> bool:
+	if not _can_revive_now(flake):
+		return false
+
+	record_scoring_move(flake.owned_player)
+	var replacement: Piece = await _apply_revive(flake)
+	await end_turn(replacement, true)
+	return true
+
+
+func _apply_revive(flake: Piece) -> Piece:
+	var owner := flake.owned_player
+	var reserve: Dictionary = revive_reserves[owner - 1]
+	var choices: Array[String] = []
+	for kind: String in PROMOTION_CHOICES:
+		if kind != "HopPiece.gd" and int(reserve.get(kind, 0)) > 0:
+			choices.append(kind)
+
 	promotion_pending = true
-	var result_piece := moved_piece
+	_refresh_revive_action_icon()
 
-	for claimant: Piece in claimants:
-		var owner := claimant.owned_player
-		var reserve := revive_reserves[owner - 1]
-		var choices: Array[String] = []
+	var cpu_claimed := (
+		is_instance_valid(cpu_player) and owner == cpu_player.player_number
+	)
+	var kind := choices[0]
+	if not cpu_claimed and choices.size() > 1:
+		kind = await _choose_promotion("HopPiece.gd", owner, choices)
 
-		for kind: String in PROMOTION_CHOICES:
-			if kind != "HopPiece.gd" and int(reserve.get(kind, 0)) > 0:
-				choices.append(kind)
+	var source_id := flake.get_instance_id()
+	var replacement := _replace_promoted_piece(flake, kind)
 
-		if choices.is_empty():
-			continue
+	reserve[kind] = int(reserve[kind]) - 1
+	if int(reserve[kind]) == 0:
+		reserve.erase(kind)
 
-		var cpu_claimed := (
-			is_instance_valid(cpu_player)
-			and owner == cpu_player.player_number
-		)
+	if cpu_claimed:
+		cpu_player.last_moved_piece = replacement
+		for record: Dictionary in cpu_player.recent_moves:
+			if int(record.get("id", -1)) == source_id:
+				record["id"] = replacement.get_instance_id()
 
-		var source_flake := claimant
-		if not cpu_claimed:
-			source_flake = await _choose_promotion_source(owner, claim_cells, true)
-			if not is_instance_valid(source_flake):
-				continue
-
-		var kind := choices[0]
-		if not cpu_claimed and choices.size() > 1:
-			kind = await _choose_promotion("HopPiece.gd", owner, choices)
-
-		var source_was_moved := source_flake == moved_piece
-		var source_id := source_flake.get_instance_id()
-		var was_cpu_last_move := cpu_claimed and cpu_player.last_moved_piece == source_flake
-
-		var replacement := _replace_promoted_piece(source_flake, kind)
-
-		if source_was_moved:
-			result_piece = replacement
-
-		if cpu_claimed:
-			if was_cpu_last_move:
-				cpu_player.last_moved_piece = replacement
-			for record: Dictionary in cpu_player.recent_moves:
-				if int(record.get("id", -1)) == source_id:
-					record["id"] = replacement.get_instance_id()
-
-		reserve[kind] = int(reserve[kind]) - 1
-		if reserve[kind] == 0:
-			reserve.erase(kind)
-
-		_refresh_capture_row_for_revives(owner)
-		promotion_has_been_claimed = true
-		promotion_turns_remaining = PROMOTION_RESPAWN_TURNS
-		_refresh_promotion_marker()
-
+	_refresh_capture_row_for_revives(owner)
+	promotion_has_been_claimed = true
+	promotion_turns_remaining = PROMOTION_RESPAWN_TURNS
+	_refresh_promotion_marker()
+	deselect_all_pieces()
 	promotion_pending = false
-	return result_piece
 
+	return replacement
 
 
 func _show_enemy_promotion(owner: int) -> void:
@@ -1476,6 +1563,7 @@ func update_all_piece_vision(excluded_pieces: Array[Piece] = []):
 	# if cpu_player == null or current_player == 1:
 	update_core_power()					
 	redraw_selected_highlights()
+	_refresh_promotion_tiles()
 
 func set_enemy_piece_visiblity(cell: Vector2i, visible: bool, viewer: int) -> void:
 	var enemy_player := 2 if viewer == 1 else 1
@@ -2135,7 +2223,7 @@ func deselect_all_pieces(excluded_pieces: Array[Piece] = []):
 	clear_captures()
 	redraw_selected_highlights()
 
-func end_turn(movedPiece: Piece):
+func end_turn(movedPiece: Piece, spent_move_on_revive: bool = false) -> void:
 	if online_disconnected:
 		return
 	if tutorial_mode:
@@ -2149,8 +2237,47 @@ func end_turn(movedPiece: Piece):
 	if is_instance_valid(cpu_player) and current_player != cpu_player.player_number:
 		cpu_player.stop_pondering()
 	clear_captures()
+
 	if _promotion_enabled():
-		movedPiece = await _resolve_promotion(movedPiece)
+		if use_legacy_promotions:
+			movedPiece = await _resolve_promotion(movedPiece)
+
+		elif not spent_move_on_revive:
+			if promotion_turns_remaining > 0:
+				promotion_turns_remaining -= 1
+				_refresh_promotion_marker()
+
+			elif _can_revive_now(movedPiece):
+				var origin := movedPiece.last_move_origin
+				var started_in_region := (
+					origin == board_center
+					or get_surrounding_cells(board_center).has(origin)
+				)
+
+				if not started_in_region:
+					var cpu_controls_flake := (
+						is_instance_valid(cpu_player)
+						and movedPiece.owned_player == cpu_player.player_number
+					)
+					var accept_revive := cpu_controls_flake
+
+					if not cpu_controls_flake:
+						promotion_pending = true
+						_refresh_revive_action_icon()
+
+						var entry_cell: Array[Vector2i] = [movedPiece.get_cur_pos()]
+						var selected: Piece = await _choose_promotion_source(
+							movedPiece.owned_player, entry_cell, true
+						)
+						accept_revive = is_instance_valid(selected)
+						promotion_pending = false
+
+					if accept_revive:
+						movedPiece = await _apply_revive(movedPiece)
+
+	score_discoveries()
+	score_core_threats(current_player)
+	_refresh_score_text()
 
 	if not online_game:
 		if is_instance_valid(cpu_player):
@@ -2468,6 +2595,19 @@ func handle_touch_tap(screen_position: Vector2) -> void:
 			promotion_sources_by_cell.clear()
 			promotion_source_chosen.emit(target)
 		return
+	
+	var revive_cell := screen_to_board_cell(screen_position)
+	var icon := revive_icons.get(revive_cell) as Sprite2D
+	if is_instance_valid(icon) and icon.is_visible_in_tree():
+		var icon_point := icon.make_canvas_position_local(screen_position)
+		if icon.get_rect().has_point(icon_point):
+			for flake: Piece in player_pieces[current_player - 1]:
+				if not _can_revive_now(flake) or not flake.can_control_piece():
+					continue
+				if flake.get_cur_pos() == revive_cell:
+					await _spend_move_on_revive(flake)
+					return
+
 
 	# Reuse the existing click logic only after confirming a tap.
 	var click := InputEventMouseButton.new()
@@ -3147,6 +3287,8 @@ func save_offline_checkpoint(
 				"kind": piece.get_script().resource_path.get_file(),
 				"player": piece.owned_player,
 				"cell": piece.get_cur_pos(),
+				"scouted_by_opponent": piece.scouted_by_opponent,
+				"earned_core_threat_points": piece.earned_core_threat_points,
 				"direction": (
 					piece.cur_direction
 					if piece is TowerRotatePiece
@@ -3179,6 +3321,9 @@ func save_offline_checkpoint(
 		"turn": turn,
 		"promotion_turns_remaining": promotion_turns_remaining,
 		"promotion_has_been_claimed": promotion_has_been_claimed,
+		"player_scores": player_scores.duplicate(),
+		"player_scoring_moves": player_scoring_moves.duplicate(),
+		"speed_bonus_available": speed_bonus_available,
 		"use_legacy_promotions": use_legacy_promotions,
 		"revive_reserves": revive_reserves.duplicate(true),
 		"handoff_pending": handoff_pending,
@@ -3257,6 +3402,11 @@ func restore_offline_checkpoint(data: Dictionary) -> bool:
 	game_setup_complete = false
 	current_player = int(data["current_player"])
 	turn = int(data.get("turn", 1))
+
+	player_scores.assign(data.get("player_scores", [0, 0]))
+	player_scoring_moves.assign(data.get("player_scoring_moves", [0, 0]))
+	speed_bonus_available = bool(data.get("speed_bonus_available", false))
+
 	promotion_turns_remaining = maxi(
 		0,
 		int(data.get("promotion_turns_remaining", PROMOTION_FIRST_TURN - 1))
@@ -3288,6 +3438,8 @@ func restore_offline_checkpoint(data: Dictionary) -> bool:
 		var scene: PackedScene = scenes[record["kind"]]
 		var piece := scene.instantiate() as Piece
 		piece.owned_player = int(record["player"])
+		piece.scouted_by_opponent = bool(record.get("scouted_by_opponent", false))
+		piece.earned_core_threat_points = bool(record.get("earned_core_threat_points", false))
 		player_pieces[piece.owned_player - 1].append(piece)
 		pieces_container.add_child(piece)
 		piece.setup(record["cell"], self)
@@ -3351,6 +3503,10 @@ func restore_offline_checkpoint(data: Dictionary) -> bool:
 	update_all_piece_vision()
 	update_all_core_power_counts()
 	game_setup_complete = true
+
+	if not data.has("player_scores"):
+		score_discoveries()
+
 	update_core_power()
 	update_turn_text()
 
@@ -3505,6 +3661,77 @@ func _on_stay_button_pressed() -> void:
 	update_all_piece_vision()
 	turn_menu.hide()
 	save_offline_checkpoint()
+
+const CAPTURE_POINTS_PER_VALUE := 10
+const UPSET_POINTS_PER_VALUE := 5
+const CORE_THREAT_POINTS := 25
+const DISCOVERY_POINTS := 2
+const WIN_POINTS := 250
+const MAX_SPEED_BONUS := 200
+const SPEED_PENALTY_PER_MOVE := 5
+
+var player_scores: Array[int] = [0, 0]
+var player_scoring_moves: Array[int] = [0, 0]
+var speed_bonus_available := true
+var displayed_core_count := 0
+
+
+func record_scoring_move(owner: int) -> void:
+	if game_setup_complete and not tutorial_mode:
+		player_scoring_moves[owner - 1] += 1
+
+
+func score_capture(attacker: Piece, victim: Piece) -> void:
+	if tutorial_mode or not game_setup_complete:
+		return
+
+	var captured_value := int(victim.piece_value)
+	var value_difference := maxi(0, captured_value - int(attacker.piece_value))
+	var points := captured_value * CAPTURE_POINTS_PER_VALUE
+	points += value_difference * UPSET_POINTS_PER_VALUE
+	player_scores[attacker.owned_player - 1] += points
+	_refresh_score_text()
+
+
+func score_discoveries(award_points: bool = true) -> void:
+	for owner in [1, 2]:
+		var opponent := 3 - int(owner)
+		for enemy: Piece in player_pieces[opponent - 1]:
+			if enemy.scouted_by_opponent:
+				continue
+			if hasCellInVision(owner, enemy.get_cur_pos()):
+				enemy.scouted_by_opponent = true
+				if award_points:
+					player_scores[owner - 1] += DISCOVERY_POINTS
+
+
+func score_core_threats(owner: int) -> void:
+	var enemy_core: CorePiece = null
+	for enemy: Piece in player_pieces[2 - owner]:
+		if enemy is CorePiece:
+			enemy_core = enemy as CorePiece
+			break
+
+	if enemy_core == null:
+		return
+
+	var target := enemy_core.get_cur_pos()
+	if not hasCellInVision(owner, target):
+		return
+
+	# Use the same attack rules as highlight_core_attackers().
+	regenerate_all_piece_moves(owner, true)
+	for attacker: Piece in player_pieces[owner - 1]:
+		if attacker.earned_core_threat_points:
+			continue
+
+		var threatens := attacker.cur_moves.has(target)
+		if attacker is TowerRotatePiece:
+			threatens = (attacker as TowerRotatePiece).can_attack_cell_after_any_rotation(target)
+
+		if threatens:
+			attacker.earned_core_threat_points = true
+			player_scores[owner - 1] += CORE_THREAT_POINTS
 
 @onready var music_player: AudioStreamPlayer2D = $"../AudioStreamPlayer2D"
 @onready var game_sounds: AudioStreamPlayer =$"../GameSounds"
