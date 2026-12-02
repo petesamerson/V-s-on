@@ -3503,7 +3503,8 @@ func restore_offline_checkpoint(data: Dictionary) -> bool:
 	update_all_piece_vision()
 	update_all_core_power_counts()
 	game_setup_complete = true
-
+	NetworkManager.track_match(self)
+	jj
 	if not data.has("player_scores"):
 		score_discoveries()
 

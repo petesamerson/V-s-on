@@ -1,10 +1,17 @@
 import { DurableObject } from "cloudflare:workers";
+import path from "path/win32";
 
 // const ROOM_PATH = /^\/ws\/([A-HJ-NP-Z2-9]{6})\/(create|join)$/i;
 const ROOM_PATH = /^\/ws\/(\d{6})\/(create|join)$/;
 
 export class MyDurableObject extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
+        const path = new URL(request.url).pathname;
+
+    if (path === "/activity/ping" || path === "/activity/counts") {
+      return this.handleActivity(request, path);
+    }
+
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("A WebSocket connection is required.", { status: 426 });
     }
@@ -46,6 +53,62 @@ export class MyDurableObject extends DurableObject<Env> {
     return response;
   }
 
+  private async handleActivity(request: Request, path: string): Promise<Response> {
+    const headers = {
+      "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "no-store",
+    };
+
+    const isPing = path === "/activity/ping";
+    const allowedMethod = isPing ? "POST" : "GET";
+
+    if (request.method !== allowedMethod) {
+      return new Response(null, {
+        status: 405,
+        headers: { ...headers, Allow: allowedMethod },
+      });
+    }
+
+    let installId = "";
+    if (isPing) {
+      installId = await request.text();
+      if (!/^[0-9a-f]{32}$/.test(installId)) {
+        return new Response("Invalid install ID", { status: 400, headers });
+      }
+    }
+
+    const sql = this.ctx.storage.sql;
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS player_activity (
+        install_id TEXT PRIMARY KEY,
+        last_seen INTEGER NOT NULL
+      )
+    `);
+
+    const now = Math.floor(Date.now() / 1000);
+
+    if (isPing) {
+      sql.exec(`
+        INSERT INTO player_activity (install_id, last_seen) VALUES (?, ?)
+        ON CONFLICT(install_id) DO UPDATE SET last_seen = excluded.last_seen
+      `, installId, now);
+
+      return new Response(null, { status: 204, headers });
+    }
+
+    const monthAgo = now - 30 * 86400;
+    sql.exec("DELETE FROM player_activity WHERE last_seen < ?", monthAgo);
+
+    const counts = sql.exec(`
+      SELECT
+        COUNT(CASE WHEN last_seen >= ? THEN 1 END) AS active_5m,
+        COUNT(CASE WHEN last_seen >= ? THEN 1 END) AS active_24h,
+        COUNT(*) AS active_30d
+      FROM player_activity
+    `, now - 300, now - 86400).one();
+
+    return Response.json(counts, { headers });
+  }
   webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
     if (typeof message !== "string" || message.length > 16_384) {
       ws.close(1009, "Invalid or oversized message.");
@@ -123,6 +186,9 @@ export class MyDurableObject extends DurableObject<Env> {
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/activity/ping" || url.pathname === "/activity/counts") {
+      return env.MY_DURABLE_OBJECT.getByName("player-activity").fetch(request);
+    }
 
     if (url.pathname === "/" && request.headers.get("Upgrade") !== "websocket") {
       return new Response("V!s!on room server is ready.");

@@ -42,9 +42,74 @@ func join_room(code: String) -> void:
 func _is_valid_room_code(code: String) -> bool:
 	return code.length() == 6 and code.is_valid_int()
 
-func _ready() -> void:
-	pass
+const ACTIVITY_ID_PATH := "user://activity_id.txt"
+const ACTIVITY_INTERVAL := 60.0
 
+var activity_request := HTTPRequest.new()
+var activity_timer := Timer.new()
+var activity_board: Node
+var activity_id := ""
+
+
+func _ready() -> void:
+	activity_request.timeout = 8.0
+	add_child(activity_request)
+
+	activity_timer.wait_time = ACTIVITY_INTERVAL
+	activity_timer.timeout.connect(_send_activity_ping)
+	add_child(activity_timer)
+
+
+func track_match(board: Node) -> void:
+	activity_board = board
+
+	if activity_id.is_empty():
+		activity_id = _load_activity_id()
+	if activity_id.is_empty():
+		return
+
+	_send_activity_ping()
+	activity_timer.start()
+
+
+func _load_activity_id() -> String:
+	if FileAccess.file_exists(ACTIVITY_ID_PATH):
+		var saved := FileAccess.get_file_as_string(ACTIVITY_ID_PATH).strip_edges()
+		if saved.length() == 32 and saved.is_valid_hex_number(false):
+			return saved.to_lower()
+
+	var new_id := Crypto.new().generate_random_bytes(16).hex_encode()
+	var file := FileAccess.open(ACTIVITY_ID_PATH, FileAccess.WRITE)
+	if file == null:
+		return ""
+
+	file.store_string(new_id)
+	file.close()
+	return new_id
+
+
+func _send_activity_ping() -> void:
+	if not is_instance_valid(activity_board):
+		activity_timer.stop()
+		return
+	if not activity_board.is_inside_tree():
+		activity_timer.stop()
+		return
+	if int(activity_board.get("match_winner")) != 0:
+		activity_timer.stop()
+		return
+	if not DisplayServer.window_is_focused():
+		return
+	if activity_request.get_http_client_status() != HTTPClient.STATUS_DISCONNECTED:
+		return
+
+	var url := server_url.replace("wss://", "https://").replace("ws://", "http://")
+	activity_request.request(
+		url.trim_suffix("/") + "/activity/ping",
+		PackedStringArray(["Content-Type: text/plain"]),
+		HTTPClient.METHOD_POST,
+		activity_id
+	)
 
 func send_game_message(payload: Dictionary) -> void:
 	if socket.get_ready_state() != WebSocketPeer.STATE_OPEN:
