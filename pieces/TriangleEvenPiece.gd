@@ -11,10 +11,18 @@ func _process(delta: float) -> void:
 	pass
 
 func setup(inital_pos: Vector2i, b: TileMapLayer) -> void:
-	super.setup(inital_pos, b)
 	sprite.texture = preload("res://sprites/triangle_piece.png")
 
+	vision_range = 4
 	piece_value = 5
+	super.setup(inital_pos, b)
+
+func get_potential_vision(new_pos: Vector2i) -> Array[Vector2i]:
+	var visible: Array[Vector2i] = []
+	for cell in board.get_centered_triangle_tiles(new_pos, vision_range, 1):
+		if board.can_see_cell(new_pos, cell):
+			visible.append(cell)
+	return visible
 
 
 func on_clicked() -> void:

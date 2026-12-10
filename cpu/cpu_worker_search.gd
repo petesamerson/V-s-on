@@ -243,6 +243,16 @@ func choose(
 	var best_original: Dictionary = roots[0]["original"]
 	var fallback_score: float = -INF
 	var best_piece_safety: int = -1
+	var central_cells: Dictionary = {}
+	var starting_battery_cells: Dictionary = {}
+	var score_batteries := difficulty >= 4 and _core_threat_count(cpu_player) == 0
+
+	if score_batteries:
+		central_cells[simulation.board_center] = true
+		for cell: Vector2i in simulation.get_hexagon_tiles(simulation.board_center, 3):
+			central_cells[cell] = true
+
+		starting_battery_cells = _battery_cells(cpu_player, central_cells)
 
 	for action in roots:
 
@@ -263,6 +273,14 @@ func choose(
 
 		if _terminal_score() == WIN_SCORE:
 			piece_safety = 2
+
+		if score_batteries and piece_safety == 1:
+			var resulting_cells := _battery_cells(cpu_player, central_cells)
+			var coverage_change := resulting_cells.size() - starting_battery_cells.size()
+			var battery_bonus := clampf(float(coverage_change) * 12.0, -45.0, 45.0)
+
+			original["battery_bonus"] = battery_bonus
+			original["score"] = float(original.get("score", 0.0)) + battery_bonus
 
 		_pop(action, undo)
 
@@ -775,6 +793,23 @@ func _trim_search_actions(
 
 	return kept
 
+func _battery_cells(side: int, central_cells: Dictionary) -> Dictionary:
+	var covered: Dictionary = {}
+
+	for node in simulation.player_pieces[side - 1]:
+		var attacker := node as Model.DataPiece
+		if attacker is Model.DataCorePiece:
+			continue
+
+		for cell: Vector2i in _moves(attacker):
+			if not central_cells.has(cell) or attacker.cur_vision.has(cell):
+				continue
+
+			# A legal move outside this piece's vision requires allied vision.
+			covered[cell] = true
+
+	return covered
+
 func _legacy_preference(action: Dictionary) -> float:
 	var original: Dictionary = action.get("original", {})
 
@@ -804,6 +839,8 @@ func _legacy_preference(action: Dictionary) -> float:
 	)
 
 	var promotion_bonus := float(original.get("promotion_bonus", 0.0))
+	var urgent_denial_bonus := float(original.get("urgent_denial_bonus", 0.0))
+	var battery_bonus := float(original.get("battery_bonus", 0.0))
 	var spawn_bonus := float(original.get("spawn_bonus", 0.0))
 	var reinforcement_bonus := float(original.get("reinforcement_bonus", 0.0))
 	var development_bonus := float(original.get("development_bonus", 0.0))
@@ -812,6 +849,8 @@ func _legacy_preference(action: Dictionary) -> float:
 		original_score
 		+ reversal_penalty
 		- promotion_bonus
+		- urgent_denial_bonus
+		- battery_bonus
 		- development_bonus
 		- reinforcement_bonus
 		- spawn_bonus
@@ -824,6 +863,8 @@ func _legacy_preference(action: Dictionary) -> float:
 		+ activity_preference
 		- reversal_penalty
 		+ promotion_bonus
+		+ urgent_denial_bonus
+		+ battery_bonus
 		+ development_bonus
 		+ reinforcement_bonus
 		+ spawn_bonus

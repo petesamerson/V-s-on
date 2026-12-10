@@ -211,6 +211,8 @@ func zoom_to_global_position(
 	var tween := create_tween()
 	_auto_camera_tween = tween
 	tween.set_parallel(true)
+	tween.set_trans(Tween.TRANS_SINE)
+	tween.set_ease(Tween.EASE_IN_OUT)
 
 	tween.tween_property(
 		self,

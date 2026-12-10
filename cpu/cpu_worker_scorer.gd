@@ -75,6 +75,7 @@ var last_enemy_capturer_id := -1
 var cpu_slice_started_us: int = 0
 var promotion_cells: Dictionary = {}
 const PROMOTION_SETUP_WINDOW := 8
+const URGENT_REVIVE_CAPTURE_BONUS := 650.0
 var promotion_moves_remaining := -1
 var pickup_eligible: Array[bool] = [false, false]
 var pickup_revives := false
@@ -328,6 +329,25 @@ func take_turn() -> void:
 				piece, destination, unprotected_danger
 			)
 			move_score += promotion_bonus
+
+			var urgent_denial_bonus := 0.0
+			if not core_under_attack and not unprotected_danger:
+				move_score += _score_revive_control(piece, destination)
+
+				if (
+					difficulty >= 4
+					and pickup_revives
+					and promotion_moves_remaining >= 0
+					and promotion_moves_remaining <= 1
+					and pickup_eligible[enemy_player - 1]
+					and promotion_cells.has(destination)
+					and not piece is Model.DataCorePiece
+					and board.hasCellInVision(player_number, destination)
+				):
+					var claimant := board.get_enemy_piece_at_cell(destination, enemy_player)
+					if claimant is Model.DataHopPiece:
+						urgent_denial_bonus = URGENT_REVIVE_CAPTURE_BONUS
+
 			var development_bonus := _score_opening_development(
 				piece, destination, core_under_attack
 			)
@@ -371,6 +391,7 @@ func take_turn() -> void:
 				"early_eye_move_penalty": early_eye_move_penalty,
 				"development_bonus": development_bonus,
 				"spawn_bonus": spawn_bonus,
+				"urgent_denial_bonus": urgent_denial_bonus,
 				"reinforcement_bonus": reinforcement_bonus,
 				"promotion_bonus": promotion_bonus,
 				"unprotected_danger": unprotected_danger,
@@ -517,7 +538,13 @@ func take_turn() -> void:
 		if not action["unprotected_danger"]:
 			safer_actions.append(action)
 
-	if not safer_actions.is_empty():
+	var mistake_turn := false
+	if not core_under_attack:
+		match difficulty:
+			1: mistake_turn = rng.randf() < 0.50
+			2: mistake_turn = rng.randf() < 0.25
+
+	if not safer_actions.is_empty() and not mistake_turn:
 		actions = safer_actions
 
 		var setting_up_promotion := (
@@ -584,7 +611,7 @@ func take_turn() -> void:
 		if action["score"] >= best_score - tolerance:
 			shortlist.append(action)
 
-	var choice: Dictionary = shortlist.pick_random()
+	var choice: Dictionary = actions.pick_random() if mistake_turn else shortlist.pick_random()
 	var chosen_piece := choice["piece"] as Model.DataPiece
 	if (
 		float(choice["scout_score"]) > 0.0
@@ -628,6 +655,109 @@ func take_turn() -> void:
 		)
 
 	last_enemy_capturer_id = -1
+
+func _revive_area_coverage(cells: Array[Vector2i]) -> int:
+	var coverage := 0
+	for cell in cells:
+		if hex_distance(cell, board.board_center) <= 3:
+			coverage += 1
+	return coverage
+
+func _sentry_battery_bonus(
+	sentry: Model.DataTowerRotatePiece,
+	destination: Vector2i,
+	direction: int
+) -> float:
+	var owner := sentry.owned_player
+	var new_vision := sentry.get_potential_vision(destination, direction)
+	var best_bonus := 0.0
+
+	for cell: Vector2i in new_vision:
+		if board.hasCellInVision(owner, cell):
+			continue
+
+		# Score the new firing lane without looking up a hidden enemy.
+		if hex_distance(cell, board.board_center) > 3:
+			continue
+
+		for ally: Model.DataPiece in board.player_pieces[owner - 1]:
+			if not ally is Model.DataEyePiece:
+				continue
+
+			var eye_cell := ally.get_cur_pos()
+			for axis in range(6):
+				var line: Array = board.get_line_from_center(
+					eye_cell, axis, ally.move_range
+				)
+				if line.has(cell):
+					best_bonus = 45.0
+					return best_bonus
+
+	return best_bonus
+
+func _score_revive_control(piece: Model.DataPiece, destination: Vector2i) -> float:
+	if not pickup_revives or promotion_moves_remaining < 0:
+		return 0.0
+	if promotion_moves_remaining > PROMOTION_SETUP_WINDOW:
+		return 0.0
+	if piece is Model.DataCorePiece:
+		return 0.0
+
+	var owner := piece.owned_player
+	var opponent := 3 - owner
+	var defend_own := pickup_eligible[owner - 1]
+	var deny_enemy := pickup_eligible[opponent - 1]
+	if not defend_own and not deny_enemy:
+		return 0.0
+
+	var moves_before := piece.cur_moves
+	if piece is Model.DataTowerRotatePiece:
+		moves_before = piece.cur_possible_rotate_moves
+
+	var moves_after := get_moves_from_position(piece, destination)
+	var vision_after := piece.get_potential_vision(destination)
+	var added_vision := (
+		_revive_area_coverage(vision_after)
+		- _revive_area_coverage(piece.cur_vision)
+	)
+	var added_attacks := (
+		_revive_area_coverage(moves_after)
+		- _revive_area_coverage(moves_before)
+	)
+	var score := clampf(4.0 * added_vision + 8.0 * added_attacks, -100.0, 100.0)
+
+	for enemy: Model.DataPiece in board.player_pieces[opponent - 1]:
+		var enemy_cell := enemy.get_cur_pos()
+		if not board.hasCellInVision(owner, enemy_cell):
+			continue
+
+		var captures_enemy := destination == enemy_cell
+		var adds_threat := moves_after.has(enemy_cell) and not moves_before.has(enemy_cell)
+
+		# A Flake can approach from outside radius 3 if it can reach a claim tile.
+		if deny_enemy and enemy is Model.DataHopPiece:
+			var on_claim_tile := promotion_cells.has(enemy_cell)
+			var can_enter := false
+			for cell: Vector2i in promotion_cells:
+				if enemy.cur_moves.has(cell):
+					can_enter = true
+					break
+
+			if on_claim_tile or can_enter:
+				var urgent := promotion_moves_remaining <= 1
+				if captures_enemy:
+					score += URGENT_REVIVE_CAPTURE_BONUS if urgent else 260.0
+				elif adds_threat:
+					score += 160.0 if urgent else 80.0
+
+		# A distant spotter still matters if it can see the actual revive.
+		if defend_own and captures_enemy:
+			for cell: Vector2i in promotion_cells:
+				if enemy.cur_vision.has(cell):
+					score += 180.0
+					break
+
+	return score
 
 func _update_stationary_exposure(enemy_player: int) -> void:
 	var observed_cells: Dictionary = {}
@@ -1827,14 +1957,6 @@ func score_scouting_action(
 		score += spawn_knowledge.vision_bonus(vision) * cheap_scout
 
 	return score
-
-
-
-
-
-
-
-
 
 
 

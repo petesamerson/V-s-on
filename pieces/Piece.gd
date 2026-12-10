@@ -90,16 +90,7 @@ func get_cur_pos() -> Vector2i:
 	return board.local_to_map(position)
 
 func draw_vision_change():
-	var cur_pos := board.local_to_map(position)
-	var raw_vision = board.get_hexagon_tiles(
-		cur_pos, vision_range
-	)
-
-	cur_vision.clear()
-
-	for cell in raw_vision:
-		if board.can_see_cell(cur_pos, cell):
-			cur_vision.append(cell)
+	cur_vision = get_potential_vision(get_cur_pos())
 
 	if board.game_setup_complete:
 		board.call_deferred("update_all_piece_vision")
@@ -435,7 +426,6 @@ func move_piece(move: Vector2i):
 		effects.add_move(
 			previous_position,
 			position,
-			enemy_piece != null
 		)
 
 	if enemy_piece != null:

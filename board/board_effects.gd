@@ -1,7 +1,21 @@
 extends Node2D
 
 const GameColors = preload("res://utils/colors.gd")
+const VISION_RADIUS_SCALE := 0.70
 
+var glint_canvas: RID
+
+func _ready() -> void:
+	glint_canvas = RenderingServer.canvas_item_create()
+	RenderingServer.canvas_item_set_parent(glint_canvas, board.get_canvas_item())
+	RenderingServer.canvas_item_set_z_index(glint_canvas, -1)
+
+func _exit_tree() -> void:
+	if glint_canvas.is_valid():
+		RenderingServer.free_rid(glint_canvas)
+		glint_canvas = RID()
+
+	
 var board: Board
 var started: bool = false
 var assembling: bool = false
@@ -25,8 +39,8 @@ var fading_tiles: Dictionary = {}
 @export var selected_effect_strength: float = 0.22
 @export var powered_effect_strength: float = 0.22
 
-@export var enemy_overlap_strength: float = 0.18
-@export var enemy_overlap_speed: float = 0.65
+@export var enemy_overlap_strength: float = 0.4
+@export var enemy_overlap_speed: float = 1.5
 @export var enemy_powered_effect_strength: float = 0.24
 
 func _viewer() -> int:
@@ -350,7 +364,7 @@ func _play_discovery(cell: Vector2i, viewer: int) -> void:
 	tween.chain().tween_callback(visual.queue_free)
 
 
-func _tile_polygon(cell: Vector2i) -> PackedVector2Array:
+func _tile_polygon(cell: Vector2i, radius_scale: float = 0.94) -> PackedVector2Array:
 	var center: Vector2 = board.map_to_local(cell)
 	var size := Vector2(board.tile_set.tile_size)
 
@@ -377,7 +391,7 @@ func _tile_polygon(cell: Vector2i) -> PackedVector2Array:
 	var points := PackedVector2Array()
 
 	for corner in corners:
-		points.append(center + corner * size * 0.94)
+		points.append(center + corner * size * radius_scale)
 
 	return points
 
@@ -388,6 +402,9 @@ func _draw() -> void:
 
 	if not started or assembling or not board.game_setup_complete:
 		return
+
+	if glint_canvas.is_valid():
+		RenderingServer.canvas_item_clear(glint_canvas)
 
 	# # Do not draw from the temporary CPU perspective.
 	# if (
@@ -439,11 +456,15 @@ func _draw() -> void:
 		if enemy_vision.has(cell):
 			continue
 
-		var points: PackedVector2Array = _tile_polygon(cell)
+		var points: PackedVector2Array = _tile_polygon(cell, VISION_RADIUS_SCALE)
 		var center: Vector2 = board.map_to_local(cell)
 
+		var glint_points := points.duplicate()
+		for i in range(glint_points.size()):
+			glint_points[i] = center + (glint_points[i] - center) / 0.94
+
 		_draw_tile_glint(
-			points,
+			glint_points,
 			player_color,
 			selected_vision.has(cell),
 			center.y * 0.002
@@ -531,6 +552,7 @@ func _draw_powered_vision(
 func _draw_enemy_overlap(viewer: int) -> void:
 	var enemy: int = 3 - viewer
 	var tint: Color = GameColors.player_color(enemy)
+	var powered_tint: Color = GameColors.powered_color(enemy)
 	var visible_enemy_vision: Dictionary = {}
 	var powered_enemy_vision: Dictionary = {}
 
@@ -577,22 +599,23 @@ func _draw_enemy_overlap(viewer: int) -> void:
 			continue
 		if not visible_enemy_vision.has(cell):
 			continue
-		var points: PackedVector2Array = _tile_polygon(cell)
+		var points: PackedVector2Array = _tile_polygon(cell, VISION_RADIUS_SCALE)
 		var center: Vector2 = board.map_to_local(cell)
 
 		# A uniform base prevents underlying player fills changing the brightness.
-		var base_color: Color = tint.darkened(0.75)
+		var is_powered := powered_enemy_vision.has(cell)
+		var tile_tint := powered_tint if is_powered else tint
+		var base_color := tile_tint.darkened(0.75)
 		base_color.a = 0.3
 		draw_colored_polygon(points, base_color)
 
-		if powered_enemy_vision.has(cell):
-			_draw_enemy_powered_vision(points, center, tint)
+		if is_powered:
+			_draw_enemy_powered_vision(points, center, powered_tint)
 			_draw_enemy_selection_overlay(points, cell, viewer)
 			continue
 
-		# One full pulse every three seconds, synchronized across tiles.
 		var pulse: float = (
-			0.5 + 0.5 * sin(effect_time * TAU / 3.0)
+			0.5 + 0.5 * sin(effect_time * TAU / 5.0)
 		)
 		var alpha: float = (
 			enemy_overlap_strength * lerpf(0.7, 1.0, pulse)
@@ -625,18 +648,18 @@ func _draw_enemy_overlap(viewer: int) -> void:
 		var next_edge: int = (edge + 1) % points.size()
 		var travel: float = fposmod(edge_phase, 1.0)
 
-		var start: Vector2 = points[edge].lerp(
-			points[next_edge], travel
-		)
-		var end: Vector2 = points[edge].lerp(
-			points[next_edge], minf(travel + 0.3, 1.0)
-		)
+		var edge_start := center + (points[edge] - center) / 0.94
+		var edge_end := center + (points[next_edge] - center) / 0.94
 
-		draw_line(
+		var start := edge_start.lerp(edge_end, travel)
+		var end := edge_start.lerp(edge_end, minf(travel + 0.7, 1.0))
+
+		RenderingServer.canvas_item_add_line(
+			glint_canvas,
 			start,
 			end,
 			Color(tint, minf(alpha * 3.0, 1.0)),
-			3.0,
+			18.0,
 			true
 		)
 
@@ -697,9 +720,9 @@ func _draw_tile_glint(
 	if count < 3:
 		return
 
-	var speed: float = 0.3 if is_selected else 0.16
-	var width: float = 3.0 if is_selected else 2.0
-	var strength: float = 0.95 if is_selected else 0.7
+	var speed: float = 0.4 if is_selected else 0.2
+	var width: float = 20.0 if is_selected else 18.0
+	var strength: float = 1.0 if is_selected else 0.9
 
 	var highlight := Color(
 		minf(color.r * 1.5, 1.0),
@@ -736,7 +759,8 @@ func _draw_tile_glint(
 			)
 		)
 
-	draw_polyline_colors(
+	RenderingServer.canvas_item_add_polyline(
+		glint_canvas,
 		trail,
 		colors,
 		width,
@@ -822,6 +846,98 @@ func _clear_vision_fades() -> void:
 
 	fading_tiles.clear()
 	tile_snapshots.clear()
+
+func play_piece_death(victim: Piece) -> void:
+	var cell := victim.get_cur_pos()
+	var viewer := board.get_viewer_player()
+	if victim.owned_player != viewer and not board.hasCellInVision(viewer, cell):
+		return
+
+	var effect := Node2D.new()
+	effect.z_index = 12
+	effect.z_as_relative = false
+	add_child(effect)
+	effect.global_position = board.to_global(board.map_to_local(cell))
+
+	var ghost := Sprite2D.new()
+	ghost.texture = victim.sprite.texture
+	ghost.centered = victim.sprite.centered
+	ghost.offset = victim.sprite.offset
+	ghost.flip_h = victim.sprite.flip_h
+	ghost.flip_v = victim.sprite.flip_v
+	ghost.modulate = victim.sprite.modulate
+	effect.add_child(ghost)
+	ghost.global_transform = victim.sprite.global_transform
+
+	var is_eye := victim is EyePiece
+	var duration := 1.15 if is_eye else 0.55
+	var tint := GameColors.player_color(victim.owned_player)
+	var tile_width := float(board.tile_set.tile_size.x)
+	var impact := sqrt(clampf((float(victim.piece_value) - 1.0) / 19.0, 0.0, 1.0))
+	var tween := effect.create_tween().set_parallel(true)
+
+	if is_eye:
+		var original_scale := ghost.scale
+		tween.tween_property(
+			ghost, "scale", original_scale * 1.3, 0.18
+		).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+		tween.tween_property(
+			ghost, "scale", original_scale * Vector2(1.35, 0.08), 0.34
+		).from(original_scale * 1.3).set_delay(0.18)
+		tween.tween_property(ghost, "modulate:a", 0.0, 0.25).set_delay(0.38)
+	else:
+		tween.tween_property(ghost, "modulate:a", 0.0, 0.40).set_delay(0.15)
+
+	if is_eye or not AppSettings.low_graphics:
+		var ring := Line2D.new()
+		ring.closed = true
+		ring.width = 5.0 if is_eye else 3.0
+		ring.default_color = tint.lerp(Color.WHITE, 0.35)
+		ring.antialiased = not AppSettings.low_graphics
+		var radius := tile_width * lerpf(0.45, 2.55, impact)
+		for i in range(48):
+			ring.add_point(Vector2.from_angle(TAU * i / 48.0) * radius)
+		effect.add_child(ring)
+
+		ring.scale = Vector2.ONE * 0.25
+		tween.tween_property(ring, "scale", Vector2.ONE, duration).set_trans(
+			Tween.TRANS_QUAD
+		).set_ease(Tween.EASE_OUT)
+		tween.tween_property(
+			ring, "modulate:a", 0.0, duration * 0.7
+		).set_delay(duration * 0.3)
+
+	var streak_count := roundi(lerpf(6.0, 24.0, impact))
+	if AppSettings.low_graphics:
+		streak_count = maxi(4, roundi(streak_count * 0.5))
+
+	var reach := tile_width * lerpf(0.45, 1.55, impact)
+	var streak_length := tile_width * lerpf(0.08, 0.25, impact)
+	var travel_time := lerpf(0.28, 0.52, impact)
+	var launch_delay := 0.18 if is_eye else 0.0
+
+	for i in range(streak_count):
+		var angle := TAU * float(i) / float(streak_count)
+		var direction := Vector2.from_angle(angle)
+		# Stagger the tips so the burst has a jagged outer edge.
+		var reach_scale := 0.78 if i % 2 == 0 else 1.0
+
+		var streak := Line2D.new()
+		streak.width = lerpf(2.0, 6.0, impact) * reach_scale
+		streak.default_color = tint.lerp(Color.WHITE, 0.55)
+		streak.antialiased = not AppSettings.low_graphics
+		streak.add_point(Vector2.ZERO)
+		streak.add_point(direction * streak_length * reach_scale)
+		effect.add_child(streak)
+
+		tween.tween_property(
+			streak, "position", direction * reach * reach_scale, travel_time
+		).set_delay(launch_delay).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+
+		tween.tween_property(
+			streak, "modulate:a", 0.0, travel_time * 0.65
+		).set_delay(launch_delay + travel_time * 0.35)
+	tween.chain().tween_callback(effect.queue_free)
 
 func record_move(
 	from_position: Vector2,

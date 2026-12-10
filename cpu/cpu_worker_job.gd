@@ -55,6 +55,14 @@ func prepare(cpu: Node) -> void:
 	for side in range(2):
 		var reserve: Dictionary = source_board.revive_reserves[side]
 		engine.revive_gain[side] = 0.0
+		
+		engine.pickup_eligible[side] = (
+			not engine.pickup_revives
+			or (
+				source_board.has_lost_an_eye(side + 1)
+				and engine.revive_gain[side] > 0.0
+			)
+		)
 
 		for kind: String in revive_values:
 			if int(reserve.get(kind, 0)) > 0:
@@ -218,6 +226,7 @@ func _warm_move_lines(
 ) -> void:
 	for direction in range(6):
 		data_board.get_line_from_center(origin, direction, length)
+		
 func predict_player_move(tried_moves: Dictionary) -> bool:
 	var data_board: Model.DataBoard = engine.board
 	var cpu_side: int = engine.player_number

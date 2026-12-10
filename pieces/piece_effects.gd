@@ -50,24 +50,15 @@ func _process(delta: float) -> void:
 	queue_redraw()
 
 
-func add_move(
-	from: Vector2,
-	to: Vector2,
-	capture: bool
-) -> void:
+func add_move(from: Vector2, to: Vector2) -> void:
 	if AppSettings.low_graphics:
 		return
+
 	trails.append({
 		"from": from,
 		"to": to,
 		"age": 0.0,
 	})
-
-	if capture:
-		bursts.append({
-			"position": to,
-			"age": 0.0,
-		})
 
 
 func _draw() -> void:
@@ -77,6 +68,9 @@ func _draw() -> void:
 		return
 
 	var color: Color = GameColors.player_color(
+		piece.owned_player
+	)
+	var powered_color: Color = GameColors.powered_color(
 		piece.owned_player
 	)
 
@@ -132,7 +126,7 @@ func _draw() -> void:
 			piece.position + piece.sprite.position,
 			68.0 + sin(elapsed * 4.0) * 3.0,
 			0.0, TAU, 48,
-			Color(color, pulse), 3.0, true
+			Color(powered_color, pulse), 6.0, true
 		)
 
 		draw_move_markers(color)

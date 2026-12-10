@@ -916,6 +916,14 @@ var promotion_has_been_claimed := false
 var promotion_countdown_label: Label
 var promotion_highlight_layer: TileMapLayer
 
+func has_lost_an_eye(owner: int) -> bool:
+	# Capture history is indexed by the player who made the capture.
+	var opponent_captures: Array = player_captures[2 - owner]
+	for capture: Dictionary in opponent_captures:
+		if capture.get("name", "") == "Eye":
+			return true
+	return false
+
 func _can_revive_now(flake: Piece) -> bool:
 	if not game_setup_complete or match_winner != 0 or promotion_pending:
 		return false
@@ -924,6 +932,8 @@ func _can_revive_now(flake: Piece) -> bool:
 	if promotion_turns_remaining != 0 or not is_instance_valid(flake):
 		return false
 	if not flake is HopPiece or flake.owned_player != current_player:
+		return false
+	if not has_lost_an_eye(flake.owned_player):
 		return false
 
 	var cell := flake.get_cur_pos()
@@ -1020,6 +1030,18 @@ func _refresh_promotion_display() -> void:
 			"PromotionClaimTiles", Color.WHITE
 		)
 		promotion_highlight_layer.z_index = 3
+		var wave := ShaderMaterial.new()
+		wave.shader = preload("res://board/promotion_wave.gdshader")
+
+		var center_world := to_global(map_to_local(board_center))
+		var radius := 0.0
+		for neighbor in get_surrounding_cells(board_center):
+			var neighbor_world := to_global(map_to_local(neighbor))
+			radius = maxf(radius, center_world.distance_to(neighbor_world))
+
+		wave.set_shader_parameter("center_world", center_world)
+		wave.set_shader_parameter("wave_radius", radius * 1.65)
+		promotion_highlight_layer.material = wave
 
 	var remaining := promotion_turns_remaining
 	var pickup_active := remaining == 0
@@ -1042,6 +1064,7 @@ func _refresh_promotion_tiles() -> void:
 		return
 
 	var active := promotion_turns_remaining == 0
+
 	var warning := promotion_turns_remaining >= 1 and promotion_turns_remaining <= 3
 
 	promotion_highlight_layer.clear()
@@ -1052,8 +1075,29 @@ func _refresh_promotion_tiles() -> void:
 		for piece: Piece in side:
 			if piece is CorePiece and piece.is_visible_in_tree():
 				visible_core_cells.append(piece.get_cur_pos())
+	
+	var viewer := get_viewer_player()
+	var enemy := 3 - viewer
+	var tint := Color.WHITE
+
+	if active and not promotion_pending:
+		if use_legacy_promotions:
+			promotion_countdown_label.text = "Promotion available"
+		elif has_lost_an_eye(viewer):
+			promotion_countdown_label.text = "Revive unlocked for you"
+		elif has_lost_an_eye(enemy):
+			promotion_countdown_label.text = "Revive unlocked for P%d only" % enemy
+		else:
+			promotion_countdown_label.text = "Revive locked until you lose an Eye"
+
+	if not use_legacy_promotions:
+		if not has_lost_an_eye(viewer) and has_lost_an_eye(enemy):
+			tint = Color.WHITE.lerp(GameColors.player_color(enemy), 0.25)
+
+	promotion_highlight_layer.self_modulate = tint
 
 	if is_instance_valid(promotion_marker):
+		promotion_marker.self_modulate = tint
 		promotion_marker.visible = active and not visible_core_cells.has(board_center)
 
 	if not active and not warning:
@@ -1318,6 +1362,8 @@ var play_capture: bool = false
 var enemy_captured_this_turn = false
 
 func remove_piece(piece: Piece) -> void:
+	if is_instance_valid(board_effects):
+		board_effects.play_piece_death(piece)
 	if cpu_player == null or current_player != cpu_player.player_number:
 		play_capture = true
 		queue_game_sound(PLAYER_CAPTURE_SOUND, true)
@@ -1326,6 +1372,13 @@ func remove_piece(piece: Piece) -> void:
 
 	var capturer_index := current_player - 1
 
+	var unlocks_revive := (
+		_promotion_enabled()
+		and not use_legacy_promotions
+		and piece is EyePiece
+		and not has_lost_an_eye(piece.owned_player)
+	)
+
 	player_captures[capturer_index].append({
 		"texture": piece.sprite.texture,
 		"name": piece.getTypeString(),
@@ -1333,10 +1386,26 @@ func remove_piece(piece: Piece) -> void:
 	})
 	add_captured_piece_icon(capturer_index, piece)
 
+	if unlocks_revive:
+		_show_revive_unlock(piece.owned_player)
+		_refresh_promotion_display()
+
 	_record_revive_loss(piece)
 	player_pieces[piece.owned_player - 1].erase(piece)
 	pieces_container.remove_child(piece)
 	piece.queue_free()
+
+func _show_revive_unlock(owner: int) -> void:
+	var notice := promotion_countdown_label.duplicate() as Label
+	notice.text = "P%d lost an Eye — revive unlocked for P%d" % [owner, owner]
+	notice.self_modulate = Color.WHITE
+	notice.add_theme_color_override(
+		"font_color", Color.WHITE.lerp(GameColors.player_color(owner), 0.35)
+	)
+	stat_container.add_child(notice)
+	stat_container.move_child(notice, promotion_countdown_label.get_index() + 1)
+	notice.show()
+	get_tree().create_timer(5.0).timeout.connect(notice.queue_free)
 
 func create_capture_hud() -> void:
 	var hud := VBoxContainer.new()
@@ -1505,17 +1574,10 @@ func _apply_revive(flake: Piece) -> Piece:
 
 	return replacement
 
-
 func _show_enemy_promotion(owner: int) -> void:
-	if owner == get_viewer_player():
-		return
-
 	if enemy_promotion_label == null:
 		enemy_promotion_label = promotion_countdown_label.duplicate() as Label
 		enemy_promotion_label.name = "EnemyPromotionNotice"
-		enemy_promotion_label.text = (
-			"Enemy promoted" if use_legacy_promotions else "Enemy revived a piece"
-		)
 		stat_container.add_child(enemy_promotion_label)
 		stat_container.move_child(enemy_promotion_label, 2)
 		enemy_promotion_label.set_meta("ui_original_font_size", 24)
@@ -1526,8 +1588,10 @@ func _show_enemy_promotion(owner: int) -> void:
 		add_child(enemy_promotion_timer)
 		enemy_promotion_timer.timeout.connect(enemy_promotion_label.hide)
 
+	var action := "promoted a piece" if use_legacy_promotions else "revived a piece"
+	enemy_promotion_label.text = "P%d %s" % [owner, action]
 	enemy_promotion_label.show()
-	enemy_promotion_timer.start(3.0)
+	enemy_promotion_timer.start(8.0)
 
 func update_all_piece_vision(excluded_pieces: Array[Piece] = []):
 	var viewer := get_viewer_player()
@@ -2968,6 +3032,8 @@ func draw_vision_range(center: Vector2i, vision_range: int, color: int):
 		if (center.y + i) % 2 == 1:
 			offset_neg += 1
 
+
+#Gets one of the 6 triangles that make up a hexagon, based on the direction and radius
 func get_triangle_tiles_from_center(center: Vector2i, hex_radius: int, direction: int):
 
 	var triangle_tiles: Array[Vector2i] = []
@@ -3046,6 +3112,30 @@ func get_triangle_tiles_from_center(center: Vector2i, hex_radius: int, direction
 	triangle_tiles.append(center)
 	return triangle_tiles
 
+#triangle that expands from center with a radius
+func get_centered_triangle_tiles(
+	center: Vector2i,
+	hex_radius: int,
+	direction: int
+) -> Array[Vector2i]:
+	var triangle_tiles: Array[Vector2i] = []
+	var center_cube := offset_to_cube(center)
+	var flip_triangle := direction % 2 != 0
+
+	for cell: Vector2i in get_hexagon_tiles(center, hex_radius):
+		var delta := offset_to_cube(cell) - center_cube
+		if flip_triangle:
+			delta = -delta
+
+		# Each inequality clips one side of the triangle.
+		if (
+			delta.x - delta.y <= hex_radius
+			and delta.y - delta.z <= hex_radius
+			and delta.z - delta.x <= hex_radius
+		):
+			triangle_tiles.append(cell)
+
+	return triangle_tiles
 
 func get_hexagon_tiles(center: Vector2i, hex_radius: int):
 	var offset_pos = 0
