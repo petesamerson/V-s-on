@@ -584,7 +584,7 @@ func _on_how_to_play_pressed() -> void:
 
 
 func _on_discord_button_pressed() -> void:
-	var error := OS.shell_open("https://discord.gg/SQpMkV5UP")
+	var error := OS.shell_open("https://discord.gg/fTdXtZEfdt")
 
 	if error != OK:
 		push_warning("Could not open Discord: " + error_string(error))
