@@ -67,3 +67,18 @@ jobs:
             android \
             "$ITCH_GAME:android" \
             --userversion "$VERSION"
+      - name: Build Godot Web
+        run: |
+          mkdir -p web
+          godot --headless --path . \
+            --export-release "Web" web/index.html
+
+      - name: Upload Browser Version
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+          VERSION: ${{ github.event.release.tag_name }}
+        run: |
+          ./butler/butler push \
+            web \
+            "$ITCH_GAME:html5" \
+            --userversion "$VERSION"
