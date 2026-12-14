@@ -10,6 +10,18 @@ var enemy_player: int
 var deadline: int
 var timed_out: bool = false
 var completed_depth: int = 0
+var score_table: Dictionary = {}
+var score_hits := 0
+var desktop_workers := 4
+
+var move_table: Dictionary = {}
+var reordered_moves := 0
+var reach_cache: Dictionary = {}
+var evaluation_count: int = 0
+var tactical_time_us: int = 0
+var action_time_us: int = 0
+var regeneration_time_us: int = 0
+var action_count: int = 0
 var reached_depth_limit := false
 var branch_limit: int = 8
 var ponder_hint: Dictionary = {}
@@ -62,6 +74,7 @@ func choose(
 	enemy_player = 2 if player_id == 1 else 1
 
 	completed_depth = 0
+	evaluation_count = 0
 	reached_depth_limit = false
 	timed_out = false
 	clones.clear()
@@ -81,45 +94,7 @@ func choose(
 
 	var prep_started_ms: int = Time.get_ticks_msec()
 
-	_build_simulation(live_board)
-	var captures_so_far := (
-		live_board.player_captures[0].size()
-		+ live_board.player_captures[1].size()
-	)
-	opening_sentry_protection = captures_so_far < SENTRY_OPENING_CAPTURE_LIMIT
-
-	if opening_sentry_protection:
-		starting_cpu_sentries = _count_sentries(cpu_player)
-		starting_enemy_sentries = _count_sentries(enemy_player)
-
-	starting_piece_lead = 0
-	starting_enemy_support = 0
-
-	depowering_bonus_per_support = 0.0
-
-	var enemy_core := _core(enemy_player)
-	if difficulty >= 4 and all_enemies_known and enemy_core != null:
-		starting_piece_lead = (
-			simulation.player_pieces[cpu_player - 1].size()
-			- simulation.player_pieces[enemy_player - 1].size()
-		)
-		starting_enemy_support = enemy_core.power_count
-		var own_pieces: Array = simulation.player_pieces[cpu_player - 1]
-		var enemy_pieces: Array = simulation.player_pieces[enemy_player - 1]
-		var non_core_count := own_pieces.size() + enemy_pieces.size() - 2
-
-		if difficulty >= 5:
-			var eye_count := 0
-			for piece: Model.DataPiece in own_pieces:
-				if piece is Model.DataEyePiece:
-					eye_count += 1
-
-			if eye_count >= 4:
-				depowering_bonus_per_support += 700.0
-			if non_core_count <= 10:
-				depowering_bonus_per_support += 450.0
-
-	recent_capturer = clones.get(recent_capturer_id) as Model.DataPiece
+	_prepare_position(live_board, difficulty, recent_capturer_id)
 
 	var roots: Array[Dictionary] = []
 	var root_moves: Dictionary = {}
@@ -304,65 +279,80 @@ func choose(
 
 
 	var search_started_ms: int = Time.get_ticks_msec()
+	var pondering := cancellation != null and cancellation.record_ponder_depth
+	var helpers: Array = []
+	var lanes := 1
+
+	if (
+		difficulty >= 6
+		and not pondering
+		and OS.has_feature("pc")
+		and not OS.has_feature("web")
+		and not OS.has_feature("mobile")
+	):
+		lanes = clampi(
+			desktop_workers,
+			1,
+			mini(
+				roots.size(),
+				maxi(1, OS.get_processor_count() - 1)
+			)
+		)
 
 	for depth in range(1, max_depth + 1):
-
 
 		if _expired():
 			break
 
-		var iteration_best: Dictionary = {}
-		var iteration_score: float = -INF
-		var alpha: float = -INF
-
 		var use_exchange_extension := difficulty < 5 or depth >= 4
+		var evaluations_before := evaluation_count
 		var depth_started_ms := Time.get_ticks_msec()
 
-		for action in roots:
+		tactical_time_us = 0
+		action_time_us = 0
+		regeneration_time_us = 0
+		action_count = 0
 
-			if _expired():
-				break
+		if depth == 2:
+			for i in range(1, lanes):
+				if _expired():
+					break
 
-			opening_sentry_recapture = (
-				opening_sentry_protection
-				and action["piece"] is Model.DataTowerRotatePiece
-				and is_instance_valid(recent_capturer)
-				and action["destination"] == recent_capturer.get_cur_pos()
-			)
-
-			var undo: Dictionary = _push(action)
-
-			var value: float
-
-			if depth == 1:
-				# Establish a completed baseline without exchange extensions.
-				value = _evaluate()
-			else:
-				value = _minimax(
-					depth - 1,
-					enemy_player,
-					alpha,
-					INF,
-					use_exchange_extension
+				helpers.append(
+					_make_helper(
+						live_board,
+						difficulty,
+						recent_capturer_id
+					)
 				)
-			opening_sentry_recapture = false
-			_pop(action, undo)
 
-			if absf(value) < WIN_SCORE * 0.5:
-				value += _legacy_preference(action)
-			print(
-				"CPU depth ", depth, ": ",
-				Time.get_ticks_msec() - depth_started_ms, " ms",
-				" | timed out: ", timed_out
-			)
-			if timed_out:
-				break
+		var iteration_best: Dictionary = {}
 
-			if value > iteration_score:
-				iteration_score = value
-				iteration_best = action["original"]
+		var winner := _search_roots(
+			roots,
+			helpers,
+			depth,
+			use_exchange_extension
+		)
 
-			alpha = maxf(alpha, iteration_score)
+		if winner >= 0:
+			iteration_best = roots[winner]["original"]
+
+		print(
+			"CPU depth ", depth,
+			" | ms=", Time.get_ticks_msec() - depth_started_ms,
+			" | workers =", helpers.size() + 1,
+			" | evaluations=", evaluation_count - evaluations_before,
+			" | tactical=", tactical_time_us / 1000.0,
+			" | actions=", action_time_us / 1000.0,
+			" | regeneration=", regeneration_time_us / 1000.0,
+			" | action calls=", action_count,
+			" | score hits total=", score_hits,
+			" | reordered total=", reordered_moves,
+			" | cached=", simulation.indexed,
+			" | pondering=", pondering,
+			" | timeout=", timed_out
+		)
 
 		if timed_out:
 			break
@@ -396,8 +386,26 @@ func choose(
 					roots.push_front(preferred)
 					break
 
+		if difficulty == 6 and not pondering and 3 <= depth and depth < max_depth:
+			var now_ms := Time.get_ticks_msec()
+			var last_ms := now_ms - depth_started_ms
+			var remaining_ms := deadline - now_ms
+
+			var predicted_next_ms := (
+				float(last_ms) * 3.2
+				if depth == 3
+				else float(last_ms) * 3.5
+			)
+
+			if last_ms > 0 and remaining_ms < predicted_next_ms:
+				print(
+					"CPU stopping after depth ", depth,
+					" | remaining ms=", remaining_ms
+				)
+				break
+
 	print(
-		"CPU search completed depth ",
+		"CPU search completed depth ",			
 		completed_depth,
 		" at difficulty ",
 		difficulty
@@ -416,6 +424,9 @@ func choose(
 	)
 	reached_depth_limit = completed_depth == max_depth and not timed_out
 
+	for helper in helpers:
+		helper.simulation.dispose()
+
 	simulation.dispose()
 
 	return best_original
@@ -427,18 +438,222 @@ func _count_sentries(side: int) -> int:
 			count += 1
 	return count
 
+func _prepare_position(
+	live_board: Model.DataBoard,
+	difficulty: int,
+	recent_capturer_id: int,
+	private_geometry := false
+) -> void:
+	_build_simulation(live_board, false, private_geometry)
+
+	var captures_so_far := (
+		live_board.player_captures[0].size()
+		+ live_board.player_captures[1].size()
+	)
+
+	opening_sentry_protection = captures_so_far < SENTRY_OPENING_CAPTURE_LIMIT
+
+func _make_helper(
+	live_board: Model.DataBoard,
+	difficulty: int,
+	recent_capturer_id: int
+) -> RefCounted:
+	var worker = get_script().new()
+
+	worker.cpu_player = cpu_player
+	worker.enemy_player = enemy_player
+	worker.deadline = deadline
+	worker.cancellation = cancellation
+	worker.branch_limit = branch_limit
+
+	worker.memory_risk = memory_risk.duplicate(true)
+	worker.stationary_exposure = stationary_exposure.duplicate(true)
+
+	worker.early_eye_protection = early_eye_protection
+	worker.aggression = aggression
+
+	worker._prepare_position(
+		live_board,
+		difficulty,
+		recent_capturer_id,
+		true
+	)
+
+	return worker
+
+class RootQueue:
+	var mutex := Mutex.new()
+	var next := 0
+	var completed := 0
+	var best_index := -1
+	var best_score := -INF
+
+
+func _search_roots(
+	roots: Array[Dictionary],
+	helpers: Array,
+	depth: int,
+	extend: bool
+) -> int:
+	var queue := RootQueue.new()
+	var threads: Array[Thread] = []
+
+	for worker in helpers:
+		worker.evaluation_count = 0
+		worker.action_count = 0
+		worker.tactical_time_us = 0
+		worker.action_time_us = 0
+		worker.regeneration_time_us = 0
+		worker.score_hits = 0
+		worker.reordered_moves = 0
+
+		var thread := Thread.new()
+
+		var task: Callable = worker._search_lane.bind(
+			roots,
+			queue,
+			depth,
+			extend
+		)
+
+		if thread.start(task, Thread.PRIORITY_LOW) != OK:
+			break
+
+		threads.append(thread)
+
+	_search_lane(roots, queue, depth, extend)
+
+	for i in range(threads.size()):
+		threads[i].wait_to_finish()
+
+		var worker = helpers[i]
+
+		for field in [
+			&"evaluation_count",
+			&"action_count",
+			&"tactical_time_us",
+			&"action_time_us",
+			&"regeneration_time_us",
+			&"score_hits",
+			&"reordered_moves"
+		]:
+			set(field, get(field) + worker.get(field))
+
+		if worker.timed_out:
+			timed_out = true
+
+	if queue.completed != roots.size():
+		timed_out = true
+
+	return -1 if timed_out else queue.best_index
+
+
+func _search_lane(
+	roots: Array[Dictionary],
+	queue: RootQueue,
+	depth: int,
+	use_exchange_extension: bool
+) -> void:
+	while not _expired():
+
+		queue.mutex.lock()
+
+		var index := queue.next
+		queue.next += 1
+
+		var alpha := queue.best_score
+
+		queue.mutex.unlock()
+
+		if index >= roots.size():
+			break
+
+		var action := roots[index].duplicate()
+
+		var source: Model.DataPiece = action["original"]["piece"]
+
+		action["piece"] = clones[source.get_instance_id()]
+
+		opening_sentry_recapture = (
+			opening_sentry_protection
+			and action["piece"] is Model.DataTowerRotatePiece
+			and is_instance_valid(recent_capturer)
+			and action["destination"] == recent_capturer.get_cur_pos()
+		)
+
+		var preference := _legacy_preference(action)
+		var undo: Dictionary = _push(action)
+		var value: float
+
+		if depth == 1:
+			value = _evaluate()
+		else:
+			value = _minimax(
+				depth - 1,
+				enemy_player,
+				alpha - maxf(0.0, preference),
+				INF,
+				use_exchange_extension
+			)
+
+		opening_sentry_recapture = false
+
+		_pop(action, undo)
+
+		if absf(value) < WIN_SCORE * 0.5:
+			value += preference
+
+		if timed_out:
+			break
+
+		queue.mutex.lock()
+
+		queue.completed += 1
+
+		if (
+			value > queue.best_score
+			or (
+				value == queue.best_score
+				and index < queue.best_index
+			)
+		):
+			queue.best_index = index
+			queue.best_score = value
+
+		queue.mutex.unlock()
+
 func _build_simulation(
 	live_board: Model.DataBoard,
-	include_hidden_for_defense: bool = false
+	include_hidden_for_defense: bool = false,
+	private_geometry: bool = false
 ) -> void:
 	initial_known_tiles.clear()
 	initial_positions.clear()
+
+	reach_cache.clear()
+
+	score_table.clear()
+	score_hits = 0
+
+	move_table.clear()
+	reordered_moves = 0
+
 	simulation = Model.DataBoard.new()
 	simulation.board_center = live_board.board_center
 	simulation.board_size = live_board.board_size
+
 	simulation.board_tiles = live_board.board_tiles.duplicate()
 	simulation.wall_cells = live_board.wall_cells.duplicate()
+
+	var geometry := live_board.export_geometry_cache()
+
+	if private_geometry:
+		geometry = geometry.duplicate(true)
+
+	simulation.import_geometry_cache(geometry)
+
 	simulation.current_player = cpu_player
+
 	simulation.player_pieces = [[], []]
 
 	simulation.pieces_container = Model.PieceBag.new()
@@ -502,6 +717,7 @@ func _build_simulation(
 
 	all_enemies_known = enemy_count == visible_enemy_count
 	_refresh()
+	simulation.index_search_board()
 
 	for node in simulation.player_pieces[cpu_player - 1]:
 		var piece := node as Model.DataPiece
@@ -525,9 +741,11 @@ func _refresh() -> void:
 
 	_refresh_core_power()
 
-
-func _refresh_core_power() -> void:
+func _refresh_core_power(only_side: int = 0) -> void:
 	for side in [1, 2]:
+		if only_side != 0 and side != only_side:
+			continue
+
 		var core: Model.DataCorePiece = _core(side)
 
 		if core != null:
@@ -535,6 +753,9 @@ func _refresh_core_power() -> void:
 
 
 func _core(side: int) -> Model.DataCorePiece:
+	if simulation.indexed:
+		return simulation.cores[side - 1]
+
 	for node in simulation.player_pieces[side - 1]:
 		if node is Model.DataCorePiece:
 			return node as Model.DataCorePiece
@@ -579,10 +800,19 @@ func _actions(
 	captures_only: bool = false,
 	prefer_core_safety: bool = true
 ) -> Array[Dictionary]:
+	var action_started_us := Time.get_ticks_usec()
+	action_count += 1
+
 	simulation.current_player = side
+
+	var regeneration_started_us := Time.get_ticks_usec()
 
 	simulation.regenerate_all_piece_moves(1, true)
 	simulation.regenerate_all_piece_moves(2, true)
+
+	regeneration_time_us += (
+		Time.get_ticks_usec() - regeneration_started_us
+	)
 
 	var actions: Array[Dictionary] = []
 
@@ -616,6 +846,8 @@ func _actions(
 
 	if apply_limit:
 		actions = _trim_search_actions(actions, side, branch_limit)
+
+	action_time_us += Time.get_ticks_usec() - action_started_us
 
 	return actions
 
@@ -871,6 +1103,7 @@ func _legacy_preference(action: Dictionary) -> float:
 		- early_eye_move_penalty
 	)
 
+
 func _push(action: Dictionary) -> Dictionary:
 	var piece := action["piece"] as Model.DataPiece
 	var destination: Vector2i = action["destination"]
@@ -891,13 +1124,21 @@ func _push(action: Dictionary) -> Dictionary:
 
 	if piece is Model.DataTowerRotatePiece:
 		var tower := piece as Model.DataTowerRotatePiece
+
 		undo["direction"] = tower.cur_direction
+
 		tower.cur_direction = int(
 			action.get("direction", tower.cur_direction)
 		)
 
+	# Remove the moving piece's previous occupancy and vision.
+	simulation.unindex_piece(piece)
+
 	if captured != null:
+		simulation.unindex_piece(captured)
+
 		var group: Array = simulation.player_pieces[opponent - 1]
+
 		undo["captured_index"] = group.find(captured)
 
 		group.erase(captured)
@@ -905,16 +1146,25 @@ func _push(action: Dictionary) -> Dictionary:
 
 	piece.position = simulation.map_to_local(destination)
 
-	# Other pieces' vision does not depend on this piece's position.
 	if not piece is Model.DataCorePiece:
-		piece.cur_vision = piece.get_potential_vision(piece.get_cur_pos())
+		piece.cur_vision = piece.get_potential_vision(
+			piece.get_cur_pos()
+		)
 
-	_refresh_core_power()
+	# Register the new occupancy and vision.
+	simulation.index_piece(piece)
+
+	_refresh_core_power(piece.owned_player if captured == null else 0)
+
 	return undo
 
 
 func _pop(action: Dictionary, undo: Dictionary) -> void:
 	var piece := action["piece"] as Model.DataPiece
+
+	# Remove the simulated position and vision.
+	simulation.unindex_piece(piece)
+
 	piece.position = undo["position"]
 	piece.cur_vision = undo["vision"]
 
@@ -934,9 +1184,15 @@ func _pop(action: Dictionary, undo: Dictionary) -> void:
 
 		group.insert(int(undo["captured_index"]), captured)
 
-	simulation.current_player = int(undo["player"])
-	_refresh_core_power()
+		# Restore the captured piece's occupancy and vision.
+		simulation.index_piece(captured)
 
+	# Restore the moving piece's original occupancy and vision.
+	simulation.index_piece(piece)
+
+	simulation.current_player = int(undo["player"])
+
+	_refresh_core_power(piece.owned_player if captured == null else 0)
 
 func _terminal_score() -> float:
 	var own_core: Model.DataCorePiece = _core(cpu_player)
@@ -959,6 +1215,7 @@ func _terminal_score() -> float:
 
 
 func _evaluate() -> float:
+	evaluation_count += 1
 	var terminal: float = _terminal_score()
 
 	if terminal != 0.0:
@@ -983,10 +1240,17 @@ func _evaluate() -> float:
 					material_value += 300.0 + 600.0 * early_eye_protection
 				score += sign_value * material_value
 
-			for cell in piece.cur_vision:
-				visible_cells[cell] = true
+			if not simulation.indexed:
+				for cell in piece.cur_vision:
+					visible_cells[cell] = true
 
-		score += sign_value * float(visible_cells.size()) * 0.5
+		var count := (
+			simulation.coverage[side - 1].size()
+			if simulation.indexed
+			else visible_cells.size()
+		)
+
+		score += sign_value * float(count) * 0.5
 
 		var core: Model.DataCorePiece = _core(side)
 
@@ -1013,7 +1277,12 @@ func _evaluate() -> float:
 
 
 	score += _scouting_score()
+
+	var tactical_started_us := Time.get_ticks_usec()
+
 	score += _tactical_score()
+
+	tactical_time_us += Time.get_ticks_usec() - tactical_started_us
 	var exposure_change: float = (
 		_known_exposure_cost() - initial_exposure_cost
 	)
@@ -1050,6 +1319,18 @@ func _evaluate() -> float:
 				score -= 450.0
 	return score
 
+func _position_key(side: int) -> Array:
+	var key := [side, opening_sentry_recapture]
+
+	for group in simulation.player_pieces:
+		for piece: Model.DataPiece in group:
+			key.append(piece.get_instance_id())
+			key.append(piece.get_cur_pos())
+
+			if piece is Model.DataTowerRotatePiece:
+				key.append(piece.cur_direction)
+
+	return key
 
 func _minimax(
 	depth: int,
@@ -1059,26 +1340,87 @@ func _minimax(
 	use_exchange_extension: bool
 ) -> float:
 
-
 	if _expired():
-		return _evaluate()
+		return 0.0
 
-	var terminal: float = _terminal_score()
+	# Avoid score cache overhead during shallow searches.
+	if not use_exchange_extension:
+		if depth <= 0:
+			return _evaluate()
+
+		return _search_position(
+			depth,
+			side,
+			alpha,
+			beta,
+			false,
+			_position_key(side)
+		)
+
+	var position := _position_key(side)
+
+	var key := [
+		position,
+		depth,
+		simulation.current_player
+	]
+
+	var entry: Dictionary = score_table.get(key, {})
+
+	if not entry.is_empty():
+		var cached: float = entry["score"]
+
+		if (
+			entry["exact"]
+			or (entry["upper"] and cached <= alpha)
+			or (entry["lower"] and cached >= beta)
+		):
+			score_hits += 1
+			return cached
+
+	var value := _search_position(
+		depth,
+		side,
+		alpha,
+		beta,
+		true,
+		position
+	)
+
+	# Never store an interrupted search.
+	if not _expired():
+		score_table[key] = {
+			"score": value,
+			"exact": value > alpha and value < beta,
+			"upper": value <= alpha,
+			"lower": value >= beta,
+		}
+
+	return value
+
+
+func _search_position(
+	depth: int,
+	side: int,
+	alpha: float,
+	beta: float,
+	use_exchange_extension: bool,
+	key: Array
+) -> float:
+
+	var terminal := _terminal_score()
 
 	if terminal != 0.0:
 		return terminal
 
 	if depth <= 0:
-
-		if not use_exchange_extension:
-			return _evaluate()
-
 		return _search_exchanges(
 			side,
 			alpha,
 			beta,
 			EXCHANGE_EXTENSION_DEPTH
 		)
+
 	var actions: Array[Dictionary] = _actions(side)
 
 	if actions.is_empty() or timed_out:
@@ -1087,6 +1429,19 @@ func _minimax(
 	var maximizing: bool = side == cpu_player
 	var best: float = -INF if maximizing else INF
 	var next_side: int = 2 if side == 1 else 1
+
+	# Search the previously preferred move first.
+	var hint: Dictionary = move_table.get(key, {})
+
+	if not hint.is_empty():
+		var index := actions.find(hint)
+
+		if index > 0:
+			var preferred: Dictionary = actions.pop_at(index)
+			actions.push_front(preferred)
+			reordered_moves += 1
+
+	var best_action: Dictionary = {}
 
 	for action in actions:
 		if _expired():
@@ -1107,6 +1462,9 @@ func _minimax(
 		if timed_out:
 			break
 
+		if (maximizing and value > best) or (not maximizing and value < best):
+			best_action = action
+
 		if maximizing:
 			best = maxf(best, value)
 			alpha = maxf(alpha, best)
@@ -1119,6 +1477,9 @@ func _minimax(
 
 	if timed_out:
 		return _evaluate()
+
+	if not best_action.is_empty():
+		move_table[key] = best_action
 
 	return best
 
@@ -1227,9 +1588,29 @@ func _expired() -> bool:
 func _can_reach_core(attacker: Model.DataPiece, target: Vector2i) -> bool:
 	var origin := attacker.get_cur_pos()
 
+	var key := Vector4i(
+		origin.x,
+		origin.y,
+		target.x,
+		target.y
+	)
+
+	if not reach_cache.has(attacker):
+		reach_cache[attacker] = {}
+
+	var entries: Dictionary = reach_cache[attacker]
+
+	if not entries.has(key):
+		entries[key] = _compute_core_reach(attacker, target)
+
+	return entries[key]
+
+
+func _compute_core_reach(attacker: Model.DataPiece, target: Vector2i) -> bool:
+	var origin := attacker.get_cur_pos()
+
 	if origin == target:
 		return false
-
 	if attacker is Model.DataTowerRotatePiece:
 		for direction in range(6):
 			var first_axis: Array[Vector2i] = (
@@ -1601,6 +1982,8 @@ func _scouting_score() -> float:
 	var risk_penalty: float = 0.0
 	var development_reward: float = 0.0
 
+	var refresh_moves := true
+
 	for node in simulation.player_pieces[cpu_player - 1]:
 		var piece := node as Model.DataPiece
 		if piece is Model.DataCorePiece:
@@ -1623,7 +2006,13 @@ func _scouting_score() -> float:
 				supported = true
 				break
 
-		var threatened: bool = simulation.is_piece_under_attack(piece)
+		var threatened: bool = simulation.is_piece_under_attack(
+			piece,
+			refresh_moves
+		)
+
+		refresh_moves = false
+
 		var reward_factor: float = 1.0
 		if not supported:
 			reward_factor = 0.45
@@ -1768,7 +2157,6 @@ func _memory_danger_cost() -> float:
 
 	return total
 
-
 func _piece_actions(piece: Model.DataPiece) -> Array[Dictionary]:
 	if piece is Model.DataTowerRotatePiece:
 		return (
@@ -1777,13 +2165,19 @@ func _piece_actions(piece: Model.DataPiece) -> Array[Dictionary]:
 
 	var actions: Array[Dictionary] = []
 
-	for destination in _moves(piece):
+	var destinations: Array[Vector2i] = piece.cur_moves
+
+	if piece is Model.DataCorePiece:
+		destinations = _moves(piece)
+
+	for destination in destinations:
 		actions.append({
 			"piece": piece,
 			"destination": destination,
 		})
 
 	return actions
+
 
 func _directional_priority(action: Dictionary) -> float:
 	var piece := action["piece"] as Model.DataPiece

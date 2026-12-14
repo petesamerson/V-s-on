@@ -219,40 +219,15 @@ func update_capture_on_board():
 				board.set_take_piece_sprite(cell)
 				break
 
-# func highlight_vision_range():
-# 	print("hightlight")
-# 	for cell in cur_vision:
-# 		if(owned_player == 1):
-# 			board.set_cell(cell, Tiles.DARK_BLUE_OUTLINE, Vector2i(0,0))
-# 		else:
-# 			board.set_cell(cell, Tiles.DARK_RED_OUTLINE, Vector2i(0,0))
-
-# 	board.update_selection_panel(self)
 func highlight_vision_range():
 	board.update_selection_panel(self)
 
-# func update_piece_color():
-# 	if sprite == null: return
-# 	print("piece_color_update " + str(selected))
-# 	if(selected):
-# 		sprite.modulate = Color.WHITE
-# 	else:
-# 		if(owned_player == 1):
-# 			if(powered):
-# 				sprite.modulate = GameColors.PLAYER_BLUE_POWER
-# 			else:
-# 				sprite.modulate = GameColors.PLAYER_BLUE
-# 		else:
-# 			if(powered):
-# 				sprite.modulate = GameColors.PLAYER_RED_POWER
-# 			else:
-# 				sprite.modulate = GameColors.PLAYER_RED
 
 func update_piece_color():
 	if sprite == null:
 		return
 
-	var color: Color = GameColors.player_color(owned_player)
+	var color: Color = GameColors.piece_color(owned_player)
 
 	if powered:
 		color = GameColors.powered_color(owned_player)
@@ -317,11 +292,16 @@ func handle_board_click(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 
 		armed = false
-		board.deselect_all_pieces()
+		board.deselect_all_pieces([], false)
 		board.update_all_piece_vision()
 
-		friendly.on_clicked()
+		if friendly is TowerRotatePiece:
+			(friendly as TowerRotatePiece).select_piece()
+		else:
+			friendly.on_clicked()
+
 		friendly.armed = true
+
 		board.update_selection_panel(friendly)
 
 		if board.tutorial_mode and friendly.selected:

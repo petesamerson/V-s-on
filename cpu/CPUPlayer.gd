@@ -181,8 +181,16 @@ func _process(_delta: float) -> void:
 
 
 func _start_ponder_preparation() -> void:
+	var prepare_start := Time.get_ticks_usec()
+
 	var job := WorkerJob.new()
 	job.prepare(self)
+
+	print(
+		"PROFILE | ponder preparation=",
+		(Time.get_ticks_usec() - prepare_start) / 1000.0,
+		" ms"
+	)
 
 	_ponder_job = job
 	_ponder_preparing = true
@@ -200,27 +208,16 @@ func _start_ponder_preparation() -> void:
 
 	_ponder_thread = thread
 
-
 func _start_next_ponder_job() -> void:
 	if _ponder_predictions_started >= 2:
 		_ponder_active = false
 		return
+
 	var job := WorkerJob.new()
 	job.prepare(self)
 
-	if not job.predict_player_move(_ponder_tried_moves):
-		job.engine.board.dispose()
-		_ponder_active = false
-		return
+	job.prediction_attempts = _ponder_tried_moves.duplicate(true)
 
-	var tried_destinations: Array = _ponder_tried_moves.get(job.predicted_piece_id, [])
-	tried_destinations.append(job.predicted_to)
-	_ponder_tried_moves[job.predicted_piece_id] = tried_destinations
-
-	# var mobile := OS.has_feature("android") or OS.has_feature("ios")
-	# job.budget_override_ms = 1500 if mobile else 2500
-
-	_ponder_key = job.position_key()
 	_ponder_cancellation = Cancellation.new()
 	_ponder_cancellation.record_ponder_depth = true
 	job.cancellation = _ponder_cancellation
@@ -228,11 +225,13 @@ func _start_next_ponder_job() -> void:
 	var thread := Thread.new()
 	_ponder_job = job
 
-	if thread.start(job.compute, Thread.PRIORITY_LOW) != OK:
+	if thread.start(
+		job.compute_ponder,
+		Thread.PRIORITY_LOW
+	) != OK:
 		job.engine.board.dispose()
 		_ponder_job = null
 		_ponder_cancellation = null
-		_ponder_key = []
 		_ponder_active = false
 		return
 
@@ -245,8 +244,28 @@ func _finish_ponder_job() -> void:
 
 	if _ponder_preparing:
 		_ponder_geometry = result
-	else:
+
+	elif bool(result.get("no_prediction", false)):
+		_ponder_active = false
+		_ponder_predictions_started = 2
+
+	elif not _ponder_job.predicted_key.is_empty():
+		_ponder_key = _ponder_job.predicted_key
+
+		var piece_id := _ponder_job.predicted_piece_id
+
+		var tried_destinations: Array = (
+			_ponder_tried_moves.get(piece_id, [])
+		)
+
+		tried_destinations.append(
+			_ponder_job.predicted_to
+		)
+
+		_ponder_tried_moves[piece_id] = tried_destinations
+
 		var reply := _ponder_cancellation.read_ponder_checkpoint()
+
 		if (
 			not bool(result.get("cancelled", false))
 			and int(result.get("completed_search_depth", 0)) > 0
@@ -323,7 +342,16 @@ func take_turn() -> void:
 	var job := WorkerJob.new()
 	job.prepare(self)
 
+	match job.engine.difficulty:
+		4:
+			job.budget_override_ms = 1500
+		5:
+			job.budget_override_ms = 3000
+		6:
+			job.budget_override_ms = 5500
+
 	var pondered := await _collect_pondered_turn(job.position_key())
+
 	if _search_cancelled or not is_inside_tree():
 		job.engine.board.dispose()
 		return
@@ -374,8 +402,19 @@ func take_turn() -> void:
 		tower.cur_direction = int(rotation["direction"])
 		tower.cur_vision = tower.get_potential_vision(tower.get_cur_pos(), tower.cur_direction)
 		tower.update_sprite_rotation()
+
+	var vision_start := Time.get_ticks_usec()
+
 	board.update_all_core_power_counts()
-	board.update_all_piece_vision()
+
+	if not result["rotations"].is_empty():
+		board.update_all_piece_vision()
+
+	print(
+		"PROFILE | rotation vision=",
+		(Time.get_ticks_usec() - vision_start) / 1000.0,
+		" ms"
+	)
 
 	var destination: Vector2i = result["destination"]
 	var legal_moves: Array[Vector2i] = chosen.generate_possible_moves(chosen.get_cur_pos()).duplicate()
@@ -405,9 +444,38 @@ func take_turn() -> void:
 	if recent_moves.size() > 2:
 		recent_moves.pop_back()
 
+	var move_start := Time.get_ticks_usec()
+
 	chosen.move_piece(destination)
-	chosen.draw_vision_change()
+
+	var vision_update_start := Time.get_ticks_usec()
+
+	if chosen is CorePiece or chosen is HopPiece:
+		chosen.draw_vision_change()
+	else:
+		chosen.cur_vision = chosen.get_potential_vision(
+			chosen.get_cur_pos()
+		)
+
+		if chosen is TowerRotatePiece:
+			var moved_tower := chosen as TowerRotatePiece
+			moved_tower.update_sprite_rotation()
+
+	board.update_all_core_power_counts()
+
+	var end_turn_start := Time.get_ticks_usec()
+
 	await board.end_turn(chosen)
+
+	print(
+		"PROFILE | move=",
+		(vision_update_start - move_start) / 1000.0,
+		" | piece vision=",
+		(end_turn_start - vision_update_start) / 1000.0,
+		" | end turn=",
+		(Time.get_ticks_usec() - end_turn_start) / 1000.0,
+		" ms"
+	)
 
 func _run_turn_worker(job: WorkerJob) -> Dictionary:
 	_cancellation = Cancellation.new()
@@ -416,7 +484,10 @@ func _run_turn_worker(job: WorkerJob) -> Dictionary:
 	var thread := Thread.new()
 	_cpu_thread = thread
 
-	var start_error := thread.start(job.compute)
+	var start_error := thread.start(
+		job.compute,
+		Thread.PRIORITY_LOW
+	)
 	if start_error != OK:
 		job.engine.board.dispose()
 		_cpu_thread = null

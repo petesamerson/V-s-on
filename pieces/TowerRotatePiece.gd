@@ -48,28 +48,6 @@ func draw_vision_change():
 
 	if selected:
 		select_piece()
-# func draw_vision_change():
-	# var cur_pos = board.local_to_map(position)
-	# var raw_vision = board.get_triangle_tiles_from_center(cur_pos, vision_range, cur_direction)
-	# var new_vision: Array[Vector2i] = []
-	
-	# for cell in raw_vision:
-	# 	if board.can_see_cell(cur_pos, cell):
-	# 		new_vision.append(cell)
-
-	# for cell in cur_vision:
-	# 	board.set_cell(cell,Tiles.BLACK, Vector2i(0,0))
-
-	# cur_vision = new_vision
-	# for cell in cur_vision:
-	# 	if(owned_player == 2):
-	# 		board.set_cell(cell,Tiles.DARK_RED, Vector2i(0,0))
-	# 	else:
-	# 		board.set_cell(cell,Tiles.DARK_BLUE, Vector2i(0,0))
-			
-	# board.update_all_piece_vision([])
-	# if(selected):
-	# 	select_piece()
 
 func get_potential_vision(new_pos: Vector2i, direction: int = cur_direction) -> Array[Vector2i]:
 	var cur_pos = board.local_to_map(position)
@@ -83,13 +61,15 @@ func get_potential_vision(new_pos: Vector2i, direction: int = cur_direction) -> 
 
 #use to reselect
 func select_piece():
-	print("select piece" +  str(selected))
-	if(selected):
-		selected = false
-	on_clicked()
+	selected = false
+	_handle_selection(true)
 
 
 func on_clicked():
+	_handle_selection(false)
+
+
+func _handle_selection(vision_updated: bool):
 	if not can_control_piece():
 		return
 	var cell = board.local_to_map(position)
@@ -103,7 +83,8 @@ func on_clicked():
 		board.update_rotate_map_board()
 	else:
 		generate_possible_moves(cell)
-		draw_vision_change()
+		if not vision_updated:
+			draw_vision_change()
 		for key in rotate_map.keys(): 
 			old_rotate_tile_ids[key] = board.get_cell_source_id(rotate_map[key])
 			board.set_cell(rotate_map[key], Tiles.SNOW_FLAKE, Vector2i(0,0))
@@ -120,7 +101,7 @@ func on_clicked():
 
 		selected = true
 		update_piece_color()
-		board.deselect_all_pieces([self])
+		board.deselect_all_pieces([self], false)
 		board.update_rotate_map_board(rotate_map)
 		update_capture_on_board()
 
@@ -190,37 +171,55 @@ func generate_all_possible_moves_with_rotation(
 
 	return all_moves
 
+
 func can_attack_cell_after_any_rotation(target: Vector2i) -> bool:
 	var cur_location := get_cur_pos()
 
-	for direction in range(6):
-		var hypothetical_vision := get_potential_vision(
-			cur_location,
-			direction
-		)
-		var visible := (
-			board.hasCellInVision(owned_player, target)
-			or hypothetical_vision.has(target)
-		)
-		if not visible:
-			continue
+	if not board.cell_in_board(target):
+		return false
 
-		var first_axis = board.get_line_from_center(cur_location, direction, 10)
+	if board.friendlyPieceExistsAtCell(owned_player, target):
+		return false
+
+	var already_visible := board.hasCellInVision(
+		owned_player,
+		target
+	)
+
+	for direction in range(6):
+		var first_axis = board.get_line_from_center(
+			cur_location,
+			direction,
+			10
+		)
+
 		var second_axis = board.get_line_from_center(
 			cur_location,
 			(direction + 1) % 6,
 			10
 		)
 
-		for i in range(first_axis.size()):
-			if i % 2 != 0:
+		for i in range(0, first_axis.size(), 2):
+			var connect_line := board.hex_line(
+				first_axis[i],
+				second_axis[i]
+			)
+
+			var potential_move: Vector2i = (
+				connect_line[connect_line.size() / 2]
+			)
+
+			if potential_move != target:
 				continue
 
-			var connect_line := board.hex_line(first_axis[i], second_axis[i])
-			var potential_move: Vector2i = connect_line[connect_line.size() / 2]
-			if potential_move == target and board.cell_in_board(target):
-				if not board.friendlyPieceExistsAtCell(owned_player, target):
-					return true
+			if already_visible:
+				return true
+
+			if get_potential_vision(
+				cur_location,
+				direction
+			).has(target):
+				return true
 
 	return false
 
@@ -243,17 +242,6 @@ func handle_move_input_event(event: InputEvent):
 					cur_direction = (cur_direction + 1) % 6
 				sprite.rotation_degrees = (cur_direction + 1)*60 - 30
 
-		# for i in range(cur_rotate.size()):
-		# 	if(cell == cur_rotate[i]):
-		# 		found = true
-		# 		if(i == 0):
-		# 			if cur_direction == 0:
-		# 				cur_direction = 5
-		# 			else:
-		# 				cur_direction = cur_direction - 1
-		# 		else:
-		# 			cur_direction = (cur_direction + 1) % 6
-		# 		sprite.rotation_degrees = (cur_direction + 1)*60 - 30
 		if found and board.online_game and owned_player == board.local_player:
 			var from_cell := board.local_to_map(position)
 			NetworkManager.send_game_message({
@@ -276,9 +264,6 @@ func handle_move_input_event(event: InputEvent):
 			cur_rotate = []
 			draw_vision_change()
 		else:
-			# for i in range(cur_rotate.size()):
-			# 	var old_move = cur_rotate[i]
-			# 	board.set_cell(old_move, old_selected_rotate_tile_ids[i], Vector2i(0,0))
 			for key in rotate_map.keys():
 				var old_move = rotate_map[key]#cur_rotate[i]
 				board.set_cell(old_move, old_rotate_tile_ids[key], Vector2i(0,0))

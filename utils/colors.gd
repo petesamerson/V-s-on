@@ -26,12 +26,24 @@ const POWERED_PALETTE = [
 	Color("#FFC18A")
 ]
 
+const PIECE_PALETTE = [
+	Color("#529FFF"),
+	Color("#FF5268"),
+	Color("#31DB91"),
+	Color("#FFCB47"),
+	Color("#B780FF"),
+	Color("#FF913D")
+]
+
 # Each entry stores the selected palette index for that player.
 static var selected_color_indices: Array[int] = [0, 1]
 
 
 static func player_color(player_id: int) -> Color:
 	return PLAYER_PALETTE[_color_index(player_id)]
+
+static func piece_color(player_id: int) -> Color:
+	return PIECE_PALETTE[_color_index(player_id)]
 
 
 static func powered_color(player_id: int) -> Color:

@@ -2,6 +2,8 @@ extends Node2D
 
 const GameColors = preload("res://utils/colors.gd")
 const VISION_RADIUS_SCALE := 0.70
+var vision_polygon_cache: Dictionary = {}
+var glint_polygon_cache: Dictionary = {}
 
 var glint_canvas: RID
 
@@ -363,6 +365,36 @@ func _play_discovery(cell: Vector2i, viewer: int) -> void:
 
 	tween.chain().tween_callback(visual.queue_free)
 
+func _cached_vision_polygon(
+	cell: Vector2i
+) -> PackedVector2Array:
+	if vision_polygon_cache.has(cell):
+		return vision_polygon_cache[cell]
+
+	var points := _tile_polygon(
+		cell,
+		VISION_RADIUS_SCALE
+	)
+
+	vision_polygon_cache[cell] = points
+	return points
+
+
+func _cached_glint_polygon(
+	cell: Vector2i
+) -> PackedVector2Array:
+	if glint_polygon_cache.has(cell):
+		return glint_polygon_cache[cell]
+
+	var center: Vector2 = board.map_to_local(cell)
+	var points := _cached_vision_polygon(cell).duplicate()
+
+	for i in range(points.size()):
+		points[i] = center + (points[i] - center) / 0.94
+
+	glint_polygon_cache[cell] = points
+	return points
+
 
 func _tile_polygon(cell: Vector2i, radius_scale: float = 0.94) -> PackedVector2Array:
 	var center: Vector2 = board.map_to_local(cell)
@@ -397,6 +429,7 @@ func _tile_polygon(cell: Vector2i, radius_scale: float = 0.94) -> PackedVector2A
 
 
 func _draw() -> void:
+	var draw_start := Time.get_ticks_usec()
 	if not is_instance_valid(board):
 		return
 
@@ -456,12 +489,9 @@ func _draw() -> void:
 		if enemy_vision.has(cell):
 			continue
 
-		var points: PackedVector2Array = _tile_polygon(cell, VISION_RADIUS_SCALE)
+		var points := _cached_vision_polygon(cell)
 		var center: Vector2 = board.map_to_local(cell)
-
-		var glint_points := points.duplicate()
-		for i in range(glint_points.size()):
-			glint_points[i] = center + (glint_points[i] - center) / 0.94
+		var glint_points := _cached_glint_polygon(cell)
 
 		_draw_tile_glint(
 			glint_points,
@@ -525,6 +555,15 @@ func _draw() -> void:
 				Color(player_color, alpha)
 			)
 	_draw_enemy_overlap(viewer)
+	var draw_ms := (
+		Time.get_ticks_usec() - draw_start
+	) / 1000.0
+
+	if draw_ms > 20.0:
+		print(
+			"PROFILE | board drawing=", draw_ms,
+			" | tiles=", effect_visible.size()
+		)
 
 func _draw_powered_vision(
 	points: PackedVector2Array,
@@ -599,7 +638,7 @@ func _draw_enemy_overlap(viewer: int) -> void:
 			continue
 		if not visible_enemy_vision.has(cell):
 			continue
-		var points: PackedVector2Array = _tile_polygon(cell, VISION_RADIUS_SCALE)
+		var points: PackedVector2Array = _cached_vision_polygon(cell)
 		var center: Vector2 = board.map_to_local(cell)
 
 		# A uniform base prevents underlying player fills changing the brightness.
@@ -706,6 +745,7 @@ func _draw_enemy_powered_vision(
 	var ring_alpha: float = strength * sin(cycle * PI)
 	draw_polyline(ring, Color(tint, ring_alpha), 1.75, true)
 
+
 func _draw_tile_glint(
 	polygon: PackedVector2Array,
 	color: Color,
@@ -730,34 +770,58 @@ func _draw_tile_glint(
 		minf(color.b * 1.5, 1.0)
 	)
 
+	var head := fposmod(
+		effect_time * speed + phase_offset,
+		1.0
+	) * float(count)
+
+	var length := 13.0 * 0.018 * float(count)
+	var tail := head - length
+
 	var trail := PackedVector2Array()
 	var colors := PackedColorArray()
 
-	for i in range(14):
-		var progress: float = fposmod(
-			effect_time * speed
-			+ phase_offset
-			- float(i) * 0.018,
-			1.0
-		)
+	var head_edge := floori(head)
 
-		var perimeter_position: float = progress * float(count)
-		var edge: int = int(floor(perimeter_position))
-		var fraction: float = perimeter_position - float(edge)
+	trail.append(
+		polygon[posmod(head_edge, count)].lerp(
+			polygon[posmod(head_edge + 1, count)],
+			head - float(head_edge)
+		)
+	)
+
+	colors.append(Color(highlight, strength))
+
+	var corner := ceili(head) - 1
+
+	while float(corner) > tail:
+		var progress := (head - float(corner)) / length
 
 		trail.append(
-			polygon[edge].lerp(
-				polygon[(edge + 1) % count],
-				fraction
-			)
+			polygon[posmod(corner, count)]
 		)
 
 		colors.append(
 			Color(
 				highlight,
-				strength * (1.0 - float(i) / 14.0)
+				strength * (1.0 - progress * 13.0 / 14.0)
 			)
 		)
+
+		corner -= 1
+
+	var tail_edge := floori(tail)
+
+	trail.append(
+		polygon[posmod(tail_edge, count)].lerp(
+			polygon[posmod(tail_edge + 1, count)],
+			tail - float(tail_edge)
+		)
+	)
+
+	colors.append(
+		Color(highlight, strength / 14.0)
+	)
 
 	RenderingServer.canvas_item_add_polyline(
 		glint_canvas,
@@ -766,7 +830,6 @@ func _draw_tile_glint(
 		width,
 		true
 	)
-
 
 func _update_vision_fades(visible_cells: Dictionary) -> void:
 	# Remove completed fade records.

@@ -23,6 +23,8 @@ var budget_override_ms := 0
 var predicted_piece_id := -1
 var predicted_from := Vector2i.ZERO
 var predicted_to := Vector2i.ZERO
+var prediction_attempts: Dictionary = {}
+var predicted_key: Array = []
 
 # Call this on the main thread, before starting compute().
 func prepare(cpu: Node) -> void:
@@ -347,6 +349,23 @@ func predict_player_move(tried_moves: Dictionary) -> bool:
 			break
 
 	return true
+
+func compute_ponder() -> Dictionary:
+	if cancellation.is_cancelled():
+		engine.board.dispose()
+		return {"cancelled": true}
+
+	if not predict_player_move(prediction_attempts):
+		engine.board.dispose()
+		return {"no_prediction": true}
+
+	predicted_key = position_key()
+
+	if cancellation.is_cancelled():
+		engine.board.dispose()
+		return {"cancelled": true}
+
+	return compute()
 
 
 # Runs exclusively on a worker thread. It has no live Node references.

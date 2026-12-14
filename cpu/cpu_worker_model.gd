@@ -74,7 +74,10 @@ class DataCorePiece extends DataPiece:
 				and board.is_guarded(target):
 					continue
 
-				if calculate_move_core_power(move) == 0:
+				if board.indexed:
+					if not board.hasCellInVision(owned_player, move):
+						continue
+				elif calculate_move_core_power(move) == 0:
 					continue
 
 				if is_enemy:
@@ -152,66 +155,6 @@ class DataTowerRotatePiece extends DataPiece:
 	func get_potential_vision(new_pos: Vector2i, direction: int = cur_direction) -> Array[Vector2i]:
 		return board.potential_vision(new_pos, vision_range, direction)
 
-	func generate_possible_moves(cur_location: Vector2i) -> Array[Vector2i]:
-		cur_moves = []
-		cur_rotate = []
-		if(board == null or position == null):
-			return []
-		var first_axis = board.get_line_from_center(cur_location, cur_direction, 10)
-		var second_axis = board.get_line_from_center(cur_location, (cur_direction + 1) % 6, 10)
-
-
-		for i in range(first_axis.size()):
-			if(i%2 == 0):
-				var connect_line = board.cached_hex_line(first_axis[i], second_axis[i])
-				var potential_new_move = connect_line[(connect_line.size())/2]
-				if(board.move_visible_and_unoccupied(potential_new_move, cur_location, self)):
-					cur_moves.append(potential_new_move)
-
-		first_axis = board.get_line_from_center(cur_location, cur_direction, 10)
-		var second_direction = cur_direction
-		if(second_direction == 0):
-			second_direction = 5
-		else:
-			second_direction = (cur_direction - 1) % 6
-		second_axis = board.get_line_from_center(cur_location, second_direction, 10)
-		if(first_axis != null and second_axis != null):
-			var connect_line = board.cached_hex_line(first_axis[2], second_axis[2])
-			var potential_new_move = connect_line[(connect_line.size())/2]
-			if(board.cell_in_board(potential_new_move)):
-				if !board.does_rotate_unpower_core(self, true):
-					rotate_map["pivot1"] = potential_new_move
-
-			first_axis = board.get_line_from_center(cur_location, (cur_direction + 1) % 6, 10)
-			second_axis = board.get_line_from_center(cur_location, (cur_direction + 2) % 6, 10)
-			if(first_axis != null and second_axis != null):
-				connect_line = board.cached_hex_line(first_axis[2], second_axis[2])
-				potential_new_move = connect_line[(connect_line.size())/2]
-				if(board.cell_in_board(potential_new_move)):
-					if !board.does_rotate_unpower_core(self, false):
-						rotate_map["pivot2"] = potential_new_move
-		return cur_moves
-
-	func generate_all_possible_moves_with_rotation(
-		cur_location: Vector2i
-	) -> Array[Vector2i]:
-		var all_moves: Array[Vector2i] = []
-
-		var original_direction := cur_direction
-		var original_moves: Array[Vector2i] = cur_moves.duplicate()
-
-		for direction in range(6):
-			cur_direction = direction#posmod(original_direction + direction_offset, 6)
-
-			for move in generate_possible_moves(cur_location):
-				if not all_moves.has(move):
-					all_moves.append(move)
-
-		cur_direction = original_direction
-		cur_possible_rotate_moves  = all_moves
-		cur_moves = original_moves
-
-		return all_moves
 	
 	func generate_turn_actions() -> Array[Dictionary]:
 		var actions: Array[Dictionary] = []
@@ -236,8 +179,13 @@ class DataTowerRotatePiece extends DataPiece:
 			index += 1
 
 			cur_direction = direction
+
+			board.unindex_piece(self)
 			cur_vision = get_potential_vision(get_cur_pos())
+			board.index_piece(self)
+
 			board.update_all_core_power_counts()
+
 
 			clear_rotate_maps()
 			var destinations: Array[Vector2i] = (
@@ -270,7 +218,11 @@ class DataTowerRotatePiece extends DataPiece:
 
 		cur_direction = original_direction
 		board.current_player = original_player
+
+		board.unindex_piece(self)
 		cur_vision = original_vision
+		board.index_piece(self)
+
 		board.update_all_core_power_counts()
 
 		cur_moves = original_moves
@@ -278,42 +230,127 @@ class DataTowerRotatePiece extends DataPiece:
 		rotate_map = original_rotate_map
 
 		return actions
+	
+	var _patterns: Dictionary = {}
 
-	func can_attack_cell_after_any_rotation(target: Vector2i) -> bool:
-		var cur_location := get_cur_pos()
+	func _pattern(origin: Vector2i, direction: int) -> Dictionary:
+		var key := Vector3i(origin.x, origin.y, direction)
+
+		if _patterns.has(key):
+			return _patterns[key]
+
+		var a: Array[Vector2i] = board.get_line_from_center(
+			origin, direction, 10
+		)
+
+		var b: Array[Vector2i] = board.get_line_from_center(
+			origin, (direction + 1) % 6, 10
+		)
+
+		var left: Array[Vector2i] = board.get_line_from_center(
+			origin, (direction + 5) % 6, 10
+		)
+
+		var right: Array[Vector2i] = board.get_line_from_center(
+			origin, (direction + 2) % 6, 10
+		)
+
+		var cells: Array[Vector2i] = []
+
+		for i in range(0, a.size(), 2):
+			var line := board.cached_hex_line(a[i], b[i])
+			cells.append(line[line.size() / 2])
+
+		var p1 := board.cached_hex_line(a[2], left[2])
+		var p2 := board.cached_hex_line(b[2], right[2])
+
+		_patterns[key] = {
+			"cells": cells,
+			"pivot1": p1[p1.size() / 2],
+			"pivot2": p2[p2.size() / 2],
+		}
+
+		return _patterns[key]
+
+
+	func generate_possible_moves(cur_location: Vector2i) -> Array[Vector2i]:
+		cur_moves = []
+		cur_rotate = []
+
+		var b := board
+
+		if b == null:
+			return cur_moves
+
+		var pattern := _pattern(cur_location, cur_direction)
+
+		for cell: Vector2i in pattern["cells"]:
+			if b.move_visible_and_unoccupied(
+				cell,
+				cur_location,
+				self
+			):
+				cur_moves.append(cell)
+
+		if b.cell_in_board(pattern["pivot1"]) and not b.does_rotate_unpower_core(self, true):
+			rotate_map["pivot1"] = pattern["pivot1"]
+
+		if b.cell_in_board(pattern["pivot2"]) and not b.does_rotate_unpower_core(self, false):
+			rotate_map["pivot2"] = pattern["pivot2"]
+
+		return cur_moves
+
+
+	func generate_all_possible_moves_with_rotation(
+		cur_location: Vector2i
+	) -> Array[Vector2i]:
+		var all_moves: Array[Vector2i] = []
+
+		var original_direction := cur_direction
+		var original_moves: Array[Vector2i] = cur_moves.duplicate()
 
 		for direction in range(6):
-			var hypothetical_vision := get_potential_vision(
-				cur_location,
+			cur_direction = direction
+
+			for move in generate_possible_moves(cur_location):
+				if not all_moves.has(move):
+					all_moves.append(move)
+
+		cur_direction = original_direction
+		cur_possible_rotate_moves = all_moves
+		cur_moves = original_moves
+		return all_moves
+
+
+	func can_attack_cell_after_any_rotation(target: Vector2i) -> bool:
+		var b := board
+
+		if not b.cell_in_board(target):
+			return false
+
+		if b.friendlyPieceExistsAtCell(owned_player, target):
+			return false
+
+		var origin := get_cur_pos()
+		var visible := b.hasCellInVision(owned_player, target)
+
+		for direction in range(6):
+			var cells: Array[Vector2i] = _pattern(
+				origin,
 				direction
-			)
-			var visible := (
-				board.hasCellInVision(owned_player, target)
-				or hypothetical_vision.has(target)
-			)
-			if not visible:
+			)["cells"]
+
+			if not cells.has(target):
 				continue
 
-			var first_axis = board.get_line_from_center(cur_location, direction, 10)
-			var second_axis = board.get_line_from_center(
-				cur_location,
-				(direction + 1) % 6,
-				10
-			)
-
-			for i in range(first_axis.size()):
-				if i % 2 != 0:
-					continue
-
-				var connect_line := board.cached_hex_line(first_axis[i], second_axis[i])
-				var potential_move: Vector2i = connect_line[connect_line.size() / 2]
-				if potential_move == target and board.cell_in_board(target):
-					if not board.friendlyPieceExistsAtCell(owned_player, target):
-						return true
+			if visible or get_potential_vision(origin, direction).has(target):
+				return true
 
 		return false
 
+
 class DataBoard extends RefCounted:
+
 	var board_center: Vector2i = Vector2i(10, 10)
 	var board_size: int = 10
 	var board_tiles: Array[Vector2i] = []
@@ -328,6 +365,72 @@ class DataBoard extends RefCounted:
 	var _line_cache: Dictionary = {}
 	var _tile_lookup: Dictionary = {}
 	var _cross_line_cache: Dictionary = {}
+
+	# Only search boards maintain these indexes.
+	# Scoring boards use the existing scans.
+	var indexed := false
+	var occupants: Array[Dictionary] = [{}, {}]
+	var coverage: Array[Dictionary] = [{}, {}]
+	var cores: Array[DataCorePiece] = [null, null]
+
+	func index_search_board() -> void:
+		indexed = true
+
+		for group in player_pieces:
+			for piece: DataPiece in group:
+				index_piece(piece)
+
+	func index_piece(piece: DataPiece) -> void:
+		if not indexed:
+			return
+
+		var i := piece.owned_player - 1
+		var cell := piece.get_cur_pos()
+
+		if occupants[i].has(cell) or (piece is DataCorePiece and cores[i] != null):
+			print(
+				"CPU CACHE DISABLED",
+				" | player=", piece.owned_player,
+				" | cell=", cell,
+				" | piece=", piece,
+				" | existing=", occupants[i].get(cell),
+				" | duplicate core=",
+				piece is DataCorePiece and cores[i] != null
+			)
+
+			indexed = false
+			return
+
+		occupants[i][cell] = piece
+
+		if piece is DataCorePiece:
+			cores[i] = piece
+
+		var counts := coverage[i]
+
+		for tile in piece.cur_vision:
+			counts[tile] = int(counts.get(tile, 0)) + 1
+
+	func unindex_piece(piece: DataPiece) -> void:
+		if not indexed:
+			return
+
+		var i := piece.owned_player - 1
+
+		occupants[i].erase(piece.get_cur_pos())
+
+		if piece is DataCorePiece:
+			cores[i] = null
+
+		var counts := coverage[i]
+
+		for tile in piece.cur_vision:
+			var n := int(counts[tile]) - 1
+
+			if n == 0:
+				counts.erase(tile)
+			else:
+				counts[tile] = n
 
 	func export_geometry_cache() -> Dictionary:
 		return {
@@ -394,6 +497,11 @@ class DataBoard extends RefCounted:
 		return []
 
 	func dispose() -> void:
+		indexed = false
+		occupants.clear()
+		coverage.clear()
+		cores.clear()
+
 		player_pieces = [[], []]
 		pieces_container.items.clear()
 
@@ -410,7 +518,11 @@ class DataBoard extends RefCounted:
 		return map_spawn_cells.duplicate()
 
 	func get_enemy_piece_at_cell(cell: Vector2i, player: int) -> DataPiece:
+		if indexed:
+			return occupants[player - 1].get(cell) as DataPiece
+
 		for node in pieces_container.get_children():
+		
 			var piece := node as DataPiece
 
 			if piece != null and piece.owned_player == player:
@@ -420,7 +532,7 @@ class DataBoard extends RefCounted:
 					return piece
 
 		return null
-	
+
 	func center_influence(position: Vector2i, moves: Array[Vector2i]) -> float:
 		var score := 0.0
 
@@ -463,33 +575,52 @@ class DataBoard extends RefCounted:
 		return false
 
 	func hasCellInVision(player: int, cell: Vector2i) -> bool:
-		for p in player_pieces[player-1]:
-			if(p.cur_vision.has(cell)):
+		if indexed:
+			return coverage[player - 1].has(cell)
+
+		for p in player_pieces[player - 1]:
+			if p.cur_vision.has(cell):
 				return true
+
 		return false
 
 	func friendlyPieceExistsAtCell(player: int, cell: Vector2i) -> bool:
-		for p in player_pieces[player-1]:
-			if(p.get_cur_pos() == cell):
-				return true
-		return false
+		if indexed:
+			return occupants[player - 1].has(cell)
 
+		for p in player_pieces[player - 1]:
+			if p.get_cur_pos() == cell:
+				return true
+
+		return false
+	
 	func get_current_core() -> DataCorePiece:
+		if indexed:
+			return cores[current_player - 1]
+
 		var current_core: DataCorePiece = null
-		for c in player_pieces[current_player-1]:
-			if(c is DataCorePiece and c.owned_player == current_player):
+
+		for c in player_pieces[current_player - 1]:
+			if c is DataCorePiece and c.owned_player == current_player:
 				current_core = c
+
 		return current_core
 
-	func does_move_unpower_core(moved_piece: DataPiece, new_move: Vector2i) -> bool:
-		var core = get_current_core()
-		if core == null:
+	func does_move_unpower_core(
+		moved_piece: DataPiece,
+		new_move: Vector2i
+	) -> bool:
+		var core := get_current_core()
+
+		if core == null or core.power_count != 1:
 			return false
-		if(moved_piece.cur_vision.has(core.get_cur_pos())):
-			if(core.power_count == 1):
-				if(!moved_piece.get_potential_vision(new_move).has(core.get_cur_pos())):
-					return true
-		return false
+
+		var cell := core.get_cur_pos()
+
+		return (
+			moved_piece.cur_vision.has(cell)
+			and not moved_piece.get_potential_vision(new_move).has(cell)
+		)
 
 	func does_rotate_unpower_core(piece: DataTowerRotatePiece, first_rotate: bool) -> bool:
 		var core = get_current_core()
@@ -510,10 +641,14 @@ class DataBoard extends RefCounted:
 					return true
 		return false
 
-	func is_piece_under_attack(piece: DataPiece) -> bool:
+	func is_piece_under_attack(
+		piece: DataPiece,
+		refresh_moves: bool = true
+	) -> bool:
 		var attacker_player := 2 if piece.owned_player == 1 else 1
 
-		regenerate_all_piece_moves(attacker_player, true)
+		if refresh_moves:
+			regenerate_all_piece_moves(attacker_player, true)
 
 		var target_cell := piece.get_cur_pos()
 		var attacked := false
@@ -591,7 +726,23 @@ class DataBoard extends RefCounted:
 		return guarders
 
 	func is_guarded(target: DataPiece) -> bool:
-		return not get_guarders(target).is_empty()
+		if target == null:
+			return false
+
+		var side := target.owned_player
+		var cell := target.get_cur_pos()
+
+		for enemy: DataPiece in player_pieces[2 - side]:
+			if enemy == null or not enemy.cur_moves.has(cell):
+				continue
+
+			var origin := enemy.get_cur_pos()
+
+			for ally: DataPiece in player_pieces[side - 1]:
+				if ally != null and ally != target and ally.cur_moves.has(origin):
+					return true
+
+		return false
 
 	func can_enemy_recapture_after_move(
 		moving_piece: DataPiece,
@@ -942,4 +1093,3 @@ class DataBoard extends RefCounted:
 			results.append(cube_to_offset(c))
 
 		return results
-

@@ -34,6 +34,7 @@ var map_walls: TileMapLayer
 var board_center = Vector2i(10, 10)
 var board_size = 10
 var board_tiles: Array[Vector2i] = []
+var board_tile_lookup: Dictionary = {}
 
 var board_effects: Node2D
 var map_border: Node2D
@@ -85,6 +86,10 @@ func _ready() -> void:
 	else:
 		if not load_map_layout():
 			return
+
+	board_tile_lookup.clear()
+	for cell in board_tiles:
+		board_tile_lookup[cell] = true
 
 	board_effects = preload("res://board/board_effects.gd").new()
 	board_effects.board = self
@@ -379,14 +384,11 @@ func instantiate_core_menu():
 
 func clear_player_highlights() -> void:
 	for layers in [
-		player_fills,
-		player_powered_fills,
-		player_outlines,
 		player_selected_outlines,
 		player_move_fills
 	]:
 		for layer in layers:
-			layer.clear()		
+			layer.clear()
 
 func redraw_selected_highlights() -> void:
 	for layer in player_selected_outlines:
@@ -461,23 +463,28 @@ func create_highlight_layer(
 	return layer
 
 func refresh_powered_vision() -> void:
-	for layer in player_powered_fills:
-		layer.clear()
-
 	var viewer := get_viewer_player()
-	var layer := player_powered_fills[viewer - 1]
+	var own_index := viewer - 1
+	var desired_powered: Dictionary = {}
 
-	for piece in player_pieces[viewer - 1]:
+	for piece in player_pieces[own_index]:
 		if not piece.powered:
 			continue
 
 		for cell in piece.cur_vision:
 			if cell_in_board(cell):
-				layer.set_cell(
-					cell,
-					white_fill_source_id,
-					Vector2i.ZERO
-				)
+				desired_powered[cell] = true
+
+	for i in range(player_powered_fills.size()):
+		var cells: Dictionary = (
+			desired_powered if i == own_index else {}
+		)
+
+		_sync_vision_layer(
+			player_powered_fills[i],
+			cells,
+			white_fill_source_id
+		)
 
 
 func update_turn_text() -> void:
@@ -672,7 +679,22 @@ func _refresh_score_text() -> void:
 var timer := 0.0
 var interval := 0.25 #seconds
 
+var _last_frame_us: int = 0
+
 func _process(delta: float) -> void:
+	var now_us := Time.get_ticks_usec()
+
+	if _last_frame_us > 0:
+		var frame_ms := float(now_us - _last_frame_us) / 1000.0
+
+		if frame_ms > 50.0:
+			print(
+				"FRAME SPIKE | ms=", snappedf(frame_ms, 0.1),
+				" | thinking=", _cpu_is_thinking(),
+				" | player=", current_player
+			)
+
+	_last_frame_us = now_us
 	timer += delta
 	if timer >= interval:
 		timer = 0.0
@@ -1593,41 +1615,91 @@ func _show_enemy_promotion(owner: int) -> void:
 	enemy_promotion_label.show()
 	enemy_promotion_timer.start(8.0)
 
+func _sync_vision_layer(
+	layer: TileMapLayer,
+	desired_cells: Dictionary,
+	source_id: int
+) -> void:
+	for cell in layer.get_used_cells():
+		if not desired_cells.has(cell):
+			layer.erase_cell(cell)
+
+	for cell: Vector2i in desired_cells:
+		if layer.get_cell_source_id(cell) != source_id:
+			layer.set_cell(
+				cell,
+				source_id,
+				Vector2i.ZERO
+			)
+
 func update_all_piece_vision(excluded_pieces: Array[Piece] = []):
+	var profile_start := Time.get_ticks_usec()
 	var viewer := get_viewer_player()
 	var own_index := viewer - 1
 	var enemy_index := 1 - own_index
 
 	clear_board()
 
+	var desired_vision: Dictionary = {}
+
 	for piece in player_pieces[own_index]:
 		if not excluded_pieces.has(piece):
-			piece.draw_current_vision()
+			for cell in piece.cur_vision:
+				if cell_in_board(cell):
+					desired_vision[cell] = true
+
 			piece.update_piece_color()
+
 		piece.visible = true
 
+	for i in range(player_fills.size()):
+		var cells: Dictionary = (
+			desired_vision if i == own_index else {}
+		)
+
+		_sync_vision_layer(
+			player_fills[i],
+			cells,
+			white_fill_source_id
+		)
+
+		_sync_vision_layer(
+			player_outlines[i],
+			cells,
+			white_outline_source_id
+		)
 	for piece in player_pieces[enemy_index]:
 		piece.visible = false
 
 	for i in range(player_pieces.size()):
 		player_vision_tiles[i].clear()
+
 		for piece in player_pieces[i]:
-			for cell in piece.cur_vision:
-				player_vision_tiles[i].append(cell)
+			player_vision_tiles[i].append_array(
+				piece.cur_vision
+			)
 
-		for enemy_piece in player_pieces[enemy_index]:
-			var enemy_cell = enemy_piece.get_cur_pos()
-			var can_see_enemy := hasCellInVision(viewer, enemy_cell)
+	for enemy_piece in player_pieces[enemy_index]:
+		var enemy_cell = enemy_piece.get_cur_pos()
+		var can_see_enemy := hasCellInVision(
+			viewer, enemy_cell
+		)
 
-			enemy_piece.visible = can_see_enemy
+		enemy_piece.visible = can_see_enemy
 
-			if can_see_enemy:
-				set_enemy_piece_visiblity(enemy_cell, true, viewer)
-
+		if can_see_enemy:
+			set_enemy_piece_visiblity(
+				enemy_cell, true, viewer
+			)
 	# if cpu_player == null or current_player == 1:
 	update_core_power()					
 	redraw_selected_highlights()
 	_refresh_promotion_tiles()
+	print(
+		"PROFILE | full vision=",
+		(Time.get_ticks_usec() - profile_start) / 1000.0,
+		" ms"
+	)
 
 func set_enemy_piece_visiblity(cell: Vector2i, visible: bool, viewer: int) -> void:
 	var enemy_player := 2 if viewer == 1 else 1
@@ -1639,8 +1711,7 @@ func set_enemy_piece_visiblity(cell: Vector2i, visible: bool, viewer: int) -> vo
 			if cpu_player != null and cpu_player.player_number == enemy_player:
 				if not cpu_player.seen_by_player:
 					cpu_player.seen_by_player = true
-					queue_game_sound(ENEMY_SPOTTED_SOUND, true)
-					played_found_sound = true
+					play_discovery_sound()
 
 func hasEnemyPieceInVision(player: int, enemy: Vector2i) -> bool:
 	var enemy_player = 2 if player == 1 else 1
@@ -1771,30 +1842,25 @@ func is_piece_under_attack(piece: Piece) -> bool:
 			attacked = true
 			break
 
-	# for attacker in player_pieces[attacker_player - 1]:
-	# 	# if attacker.cur_moves.has(target_cell):
-	# 	var attacker_moves: Array[Vector2i]
-	# 	if attacker is TowerRotatePiece:
-	# 		attacker_moves = (attacker as TowerRotatePiece).cur_possible_rotate_moves
-	# 	else:
-	# 		attacker_moves = attacker.cur_moves
-
-	# 	if attacker_moves.has(target_cell):	
-	# 			attacked = true
-	# 			if piece is CorePiece:
-	# 				attacker.visible = true
-	# 			break
-
-	# current_player = previous_current_player
 	return attacked
 
-# is_enemy is to stop recursion stackoverflow
-func regenerate_all_piece_moves(player: int, is_enemy: bool = false):
+func regenerate_all_piece_moves(
+	player: int,
+	is_enemy: bool = false,
+	include_rotations: bool = true
+):
 	for p in player_pieces[player - 1]:
-		if(p is CorePiece):
-			p.generate_possible_moves(p.get_cur_pos(), is_enemy)
-		elif(p is TowerRotatePiece):
-			p.generate_all_possible_moves_with_rotation(p.get_cur_pos())
+		if p is CorePiece:
+			p.generate_possible_moves(
+				p.get_cur_pos(),
+				is_enemy
+			)
+		elif p is TowerRotatePiece:
+			if include_rotations:
+				p.generate_all_possible_moves_with_rotation(
+					p.get_cur_pos()
+				)
+
 			p.generate_possible_moves(p.get_cur_pos())
 		else:
 			p.generate_possible_moves(p.get_cur_pos())
@@ -2008,18 +2074,19 @@ func update_core_power():
 			display_winner(winner)
 			return
 	
-	highlight_core_attackers(viewed_core)
+	var core_attacked := highlight_core_attackers(viewed_core)
 
-	if is_piece_under_attack(viewed_core) and not displayed_warning_text:
+	if core_attacked and not displayed_warning_text:
 		display_core_attack()
 
-func highlight_core_attackers(core: CorePiece) -> void:
+func highlight_core_attackers(core: CorePiece) -> bool:
 	core_attacker_highlights.clear()
 
 	var enemy_player := 2 if core.owned_player == 1 else 1
 	var target_cell := core.get_cur_pos()
+	var attacked := false
 
-	regenerate_all_piece_moves(enemy_player, true)
+	regenerate_all_piece_moves(enemy_player, true, false)
 
 	for attacker in player_pieces[enemy_player - 1]:
 		var threatens_core: bool = false
@@ -2031,12 +2098,22 @@ func highlight_core_attackers(core: CorePiece) -> void:
 		else:
 			threatens_core = attacker.cur_moves.has(target_cell)
 
-		if threatens_core and attacker.is_visible_in_tree():
+		if not threatens_core:
+			continue
+
+		if not attacked and attacker is TowerRotatePiece:
+			attacker.visible = true
+
+		attacked = true
+
+		if attacker.is_visible_in_tree():
 			core_attacker_highlights.set_cell(
 				attacker.get_cur_pos(),
 				white_outline_source_id,
 				Vector2i.ZERO
 			)
+
+	return attacked
 
 func draw_powered_piece_links() -> void:
 	# Remove the permanent small connections.
@@ -2258,17 +2335,6 @@ func get_player_color(powered: bool = false) -> Color:
 
 var played_found_sound = false
 
-# func setEnemyPieceVisiblity(cell: Vector2i, visible:bool) -> void:
-# 	var enemy_player = 2 if current_player == 1 else 1
-# 	for p in player_pieces[enemy_player - 1]:
-# 		if(cell == p.get_cur_pos()):
-# 			p.visible = visible
-# 			if cpu_player.player_number == enemy_player:
-# 				if not cpu_player.seen_by_player:
-# 					cpu_player.seen_by_player = true
-# 					queue_game_sound(game_sound_files[3], true)
-# 					played_found_sound = true
-# 	return
 
 func clear_board():
 	clear_player_highlights()
@@ -2278,12 +2344,19 @@ func clear_board():
 
 	update_rotate_map_board()
 
-func deselect_all_pieces(excluded_pieces: Array[Piece] = []):
+func deselect_all_pieces(
+	excluded_pieces: Array[Piece] = [],
+	refresh_power: bool = true
+):
 	for p in pieces_container.get_children():
-		if(!excluded_pieces.has(p)):
+		if not excluded_pieces.has(p):
 			p.selected = false
+
 		p.update_piece_color()
-	update_core_power()
+
+	if refresh_power:
+		update_core_power()
+
 	clear_captures()
 	redraw_selected_highlights()
 
@@ -2449,14 +2522,11 @@ func _continue_cpu_turn() -> void:
 			current_player == cpu_player.player_number
 		)
 
-		if(enemy_captured_this_turn):
+		if enemy_captured_this_turn:
 			queue_game_sound(ENEMY_CAPTURE_SOUND, true)
 			enemy_captured_this_turn = false
-		elif(enemy_turn_interrupt):
-			queue_game_sound(ENEMY_MOVE_SOUND, true)
-		elif (played_found_sound):
+		elif cpu_player.seen_by_player:
 			queue_game_sound(ENEMY_MOVE_SOUND, false)
-			enemy_turn_interrupt = true
 
 		if player_last_moves.size() < 2:
 			if(cpu_player.last_moved_piece != null):
@@ -2544,25 +2614,6 @@ func get_enemy_player_numbers():
 			enemy_players.append((i + 1))
 	return enemy_players
 
-# func add_capture_feed_entry(capturing_piece: Piece, captured_piece: Piece) -> void:
-# 	var entry := HBoxContainer.new()
-# 	entry.add_theme_constant_override("separation", round(8 * ui_scale))
-
-# 	for piece in [capturing_piece, captured_piece]:
-# 		var icon := TextureRect.new()
-# 		var icon_side := 48.0 * ui_scale
-# 		icon.custom_minimum_size = Vector2(icon_side, icon_side)
-# 		icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-# 		icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-# 		icon.texture = piece.sprite.texture
-# 		icon.modulate = piece.sprite.modulate
-# 		entry.add_child(icon)
-
-# 	capture_feed.add_child(entry)
-
-# 	await get_tree().create_timer(2.5).timeout
-# 	if is_instance_valid(entry):
-# 		entry.queue_free()
 
 func add_capture_feed_entry(capturing_piece: Piece, captured_piece: Piece) -> void:
 
@@ -2570,20 +2621,13 @@ func add_capture_feed_entry(capturing_piece: Piece, captured_piece: Piece) -> vo
 	var player_color := GameColors.player_color(
 		capturing_piece.owned_player
 	)
-	# var player_color := (
-	# 	GameColors.PLAYER_BLUE
-	# 	if capturing_piece.owned_player == 1
-	# 	else GameColors.PLAYER_RED
-	# )
 
 	var panel_style := StyleBoxFlat.new()
 	panel_style.bg_color = player_color.darkened(0.65)
 	panel_style.bg_color.a = 0.5
 	panel_style.set_corner_radius_all(8)
 	capture_feed_panel.add_theme_stylebox_override("panel", panel_style)
-	# resize_capture_feed_panel()
-	# capture_feed_panel.show()
-	capture_feed.add_child(entry)
+
 	entry.add_theme_constant_override("separation", round(8 * ui_scale))
 
 	for i in range(2):
@@ -2727,7 +2771,10 @@ func animate_board():
 	cur_ani_x += 1
 
 func cell_in_board(cell: Vector2i) -> bool:
-	return cell in board_tiles
+	if board_tile_lookup.is_empty():
+		return cell in board_tiles
+
+	return board_tile_lookup.has(cell)
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
@@ -3810,7 +3857,7 @@ func score_core_threats(owner: int) -> void:
 		return
 
 	# Use the same attack rules as highlight_core_attackers().
-	regenerate_all_piece_moves(owner, true)
+	regenerate_all_piece_moves(owner, true, false)
 	for attacker: Piece in player_pieces[owner - 1]:
 		if attacker.earned_core_threat_points:
 			continue
@@ -3836,6 +3883,14 @@ const ENEMY_CAPTURE_SOUND = preload("res://audio/enemy_capture.wav")
 
 var sound_queue: Array[AudioStream] = []
 
+func play_discovery_sound() -> void:
+	var discovery := AudioStreamPlayer.new()
+	discovery.stream = ENEMY_SPOTTED_SOUND
+	discovery.bus = game_sounds.bus
+	discovery.volume_db = game_sounds.volume_db
+	add_child(discovery)
+	discovery.finished.connect(discovery.queue_free)
+	discovery.play()
 
 func queue_game_sound(sound: AudioStream, clearQueue: bool = false) -> void:
 	if sound == CORE_ATTACK_SOUND:
