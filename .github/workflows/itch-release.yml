@@ -4,23 +4,38 @@ on:
   release:
     types: [published]
 
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing GitHub release tag"
+        required: true
+        type: string
+
 permissions:
   contents: read
 
+concurrency:
+  group: itch-release
+  cancel-in-progress: false
+
 env:
   ITCH_GAME: sampetersonxyz/vision
+  VERSION: ${{ inputs.release_tag || github.event.release.tag_name }}
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
 
     steps:
-      - name: Download GitHub Release
+      - name: Download and verify release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ github.event.release.tag_name }}
         run: |
-          mkdir -p release
+          set -euo pipefail
+          mkdir -p release android web
 
           gh release download "$VERSION" \
             --repo "$GITHUB_REPOSITORY" \
@@ -28,11 +43,52 @@ jobs:
             --pattern "*.apk" \
             --dir release
 
-          ls -lh release
+          shopt -s nullglob
+          windows=(release/*.zip)
+          apks=(release/*.apk)
+
+          if (( ${#windows[@]} != 1 || ${#apks[@]} != 1 )); then
+            echo "::error::Expected exactly one Windows ZIP and one Android APK."
+            exit 1
+          fi
+
+          unzip -tq "${windows[0]}"
+          cp "${apks[0]}" android/
+
+      - name: Check out the release tag
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.VERSION }}
+          path: game
+          persist-credentials: false
+
+      - name: Install Godot and export templates
+        uses: chickensoft-games/setup-godot@v2
+        with:
+          version: "4.7.2"
+          use-dotnet: false
+          include-templates: true
+
+      - name: Build and verify browser game
+        run: |
+          set -euo pipefail
+          godot --headless --path game --import
+
+          godot --headless --path game \
+            --export-release "Web" "$GITHUB_WORKSPACE/web/index.html"
+
+          for file in index.html index.js index.wasm index.pck; do
+            test -s "web/$file" || {
+              echo "::error::Missing or empty web/$file"
+              exit 1
+            }
+          done
 
       - name: Install Butler
         run: |
-          curl -fsSL \
+          set -euo pipefail
+
+          curl -fsSL --retry 3 \
             https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default \
             -o butler.zip
 
@@ -40,45 +96,20 @@ jobs:
           chmod +x butler/butler
           ./butler/butler -V
 
-      - name: Upload Windows and Android
+      - name: Publish Windows, Android and HTML5
         env:
           BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
-          VERSION: ${{ github.event.release.tag_name }}
         run: |
-          shopt -s nullglob
+          set -euo pipefail
 
-          windows=(release/*.zip)
-          android=(release/*.apk)
-
-          if (( ${#windows[@]} != 1 || ${#android[@]} != 1 )); then
-            echo "Expected exactly one Windows ZIP and one Android APK."
-            exit 1
-          fi
-
-          ./butler/butler push \
-            "${windows[0]}" \
+          ./butler/butler push release/*.zip \
             "$ITCH_GAME:windows" \
             --userversion "$VERSION"
 
-          mkdir -p android
-          cp "${android[0]}" android/
-
-          ./butler/butler push \
-            android \
+          ./butler/butler push android \
             "$ITCH_GAME:android" \
             --userversion "$VERSION"
-      - name: Build Godot Web
-        run: |
-          mkdir -p web
-          godot --headless --path . \
-            --export-release "Web" web/index.html
 
-      - name: Upload Browser Version
-        env:
-          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
-          VERSION: ${{ github.event.release.tag_name }}
-        run: |
-          ./butler/butler push \
-            web \
+          ./butler/butler push web \
             "$ITCH_GAME:html5" \
             --userversion "$VERSION"
