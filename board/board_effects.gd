@@ -479,14 +479,10 @@ func _draw() -> void:
 			selected_vision[cell] = true
 
 	var enemy_vision := _enemy_vision_cells(viewer)
+	var current_vision := _visible_cells(viewer)
 
 	for cell in effect_visible:
-		# Never leave an effect on a tile that has lost vision.
-		if not board.hasCellInVision(viewer, cell):
-			continue
-		
-		# Enemy-covered tiles receive only the enemy ambient animation.
-		if enemy_vision.has(cell):
+		if not current_vision.has(cell):
 			continue
 
 		var points := _cached_vision_polygon(cell)
@@ -554,7 +550,7 @@ func _draw() -> void:
 				points,
 				Color(player_color, alpha)
 			)
-	_draw_enemy_overlap(viewer)
+	_draw_enemy_overlap(viewer, current_vision)
 	var draw_ms := (
 		Time.get_ticks_usec() - draw_start
 	) / 1000.0
@@ -588,7 +584,10 @@ func _draw_powered_vision(
 	var ring_alpha: float = powered_effect_strength * sin(cycle * PI)
 	draw_polyline(ring, Color(tint.lerp(Color.WHITE, 0.15), ring_alpha), 1.25, true)
 
-func _draw_enemy_overlap(viewer: int) -> void:
+func _draw_enemy_overlap(
+	viewer: int, 
+	current_vision: Dictionary
+) -> void:
 	var enemy: int = 3 - viewer
 	var tint: Color = GameColors.player_color(enemy)
 	var powered_tint: Color = GameColors.powered_color(enemy)
@@ -629,15 +628,17 @@ func _draw_enemy_overlap(viewer: int) -> void:
 			if piece is CorePiece and piece.is_visible_in_tree():
 				core_cells[piece.get_cur_pos()] = true
 
-	for cell in board.board_tiles:
+	if visible_enemy_vision.is_empty():
+		return
+
+	for cell in visible_enemy_vision:
+		if not current_vision.has(cell):
+			continue
 		if core_cells.has(cell):
 			continue
 		if selection_cells.has(cell):
 			continue
-		if not board.hasCellInVision(viewer, cell):
-			continue
-		if not visible_enemy_vision.has(cell):
-			continue
+
 		var points: PackedVector2Array = _cached_vision_polygon(cell)
 		var center: Vector2 = board.map_to_local(cell)
 
@@ -922,34 +923,118 @@ func play_piece_death(victim: Piece) -> void:
 	add_child(effect)
 	effect.global_position = board.to_global(board.map_to_local(cell))
 
-	var ghost := Sprite2D.new()
-	ghost.texture = victim.sprite.texture
-	ghost.centered = victim.sprite.centered
-	ghost.offset = victim.sprite.offset
-	ghost.flip_h = victim.sprite.flip_h
-	ghost.flip_v = victim.sprite.flip_v
-	ghost.modulate = victim.sprite.modulate
-	effect.add_child(ghost)
-	ghost.global_transform = victim.sprite.global_transform
-
+	var source := victim.sprite
 	var is_eye := victim is EyePiece
 	var duration := 1.15 if is_eye else 0.55
 	var tint := GameColors.player_color(victim.owned_player)
 	var tile_width := float(board.tile_set.tile_size.x)
-	var impact := sqrt(clampf((float(victim.piece_value) - 1.0) / 19.0, 0.0, 1.0))
+	var impact := sqrt(clampf(
+		(float(victim.piece_value) - 1.0) / 19.0,
+		0.0,
+		1.0
+	))
 	var tween := effect.create_tween().set_parallel(true)
 
-	if is_eye:
-		var original_scale := ghost.scale
-		tween.tween_property(
-			ghost, "scale", original_scale * 1.3, 0.18
-		).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
-		tween.tween_property(
-			ghost, "scale", original_scale * Vector2(1.35, 0.08), 0.34
-		).from(original_scale * 1.3).set_delay(0.18)
-		tween.tween_property(ghost, "modulate:a", 0.0, 0.25).set_delay(0.38)
-	else:
-		tween.tween_property(ghost, "modulate:a", 0.0, 0.40).set_delay(0.15)
+	var rect := source.get_rect()
+	var size := source.texture.get_size()
+	var origin := Vector2(0.46, 0.54)
+
+	var corners := [
+		Vector2.ZERO,
+		Vector2.RIGHT,
+		Vector2.ONE,
+		Vector2.DOWN
+	]
+
+	var cuts := 1 if AppSettings.low_graphics else (3 if is_eye else 2)
+	var delay := 0.18 if is_eye else 0.0
+	var flight := 0.76 if is_eye else 0.48
+	var distance := tile_width * (
+		1.65 if is_eye else lerpf(0.48, 1.25, impact)
+	)
+
+	for side in range(4):
+		var a: Vector2 = corners[side]
+		var b: Vector2 = corners[(side + 1) % 4]
+
+		for i in range(cuts):
+			var p := a.lerp(b, float(i) / cuts)
+			var q := a.lerp(b, float(i + 1) / cuts)
+			var pivot := (origin + p + q) / 3.0
+
+			var shard := Polygon2D.new()
+			var points := PackedVector2Array()
+			var uvs := PackedVector2Array()
+
+			for vertex: Vector2 in [origin, p, q]:
+				points.append(
+					(vertex - pivot) * rect.size
+				)
+
+				var uv := vertex
+
+				if source.flip_h:
+					uv.x = 1.0 - uv.x
+
+				if source.flip_v:
+					uv.y = 1.0 - uv.y
+
+				uvs.append(uv * size)
+
+			shard.polygon = points
+			shard.uv = uvs
+			shard.texture = source.texture
+			shard.modulate = (
+				source.modulate * source.self_modulate
+			)
+
+			effect.add_child(shard)
+
+			shard.global_transform = (
+				source.global_transform.translated_local(
+					rect.position + pivot * rect.size
+				)
+			)
+
+			var direction := (
+				shard.position - effect.to_local(
+					source.to_global(rect.get_center())
+				)
+			).normalized()
+
+			var index := side * cuts + i
+			var speed := 0.72 + 0.09 * ((index * 3) % 5)
+			var spin := 1.1 if index % 2 == 0 else -1.35
+
+			# Explode outward.
+			tween.tween_property(
+				shard,
+				"position",
+				shard.position + direction * distance * speed,
+				flight
+			).set_delay(delay).set_trans(
+				Tween.TRANS_CUBIC
+			).set_ease(Tween.EASE_OUT)
+
+			# Rotate fragments independently.
+			tween.tween_property(
+				shard,
+				"rotation",
+				shard.rotation + spin * speed,
+				flight
+			).set_delay(delay)
+
+			# Shrink fragments after the initial explosion.
+			tween.tween_property(
+				shard,
+				"scale",
+				shard.scale * 0.01,
+				flight * 0.65
+			).set_delay(
+				delay + flight * 0.35
+			).set_trans(
+				Tween.TRANS_QUAD
+			).set_ease(Tween.EASE_IN)
 
 	if is_eye or not AppSettings.low_graphics:
 		var ring := Line2D.new()
@@ -970,9 +1055,9 @@ func play_piece_death(victim: Piece) -> void:
 			ring, "modulate:a", 0.0, duration * 0.7
 		).set_delay(duration * 0.3)
 
-	var streak_count := roundi(lerpf(6.0, 24.0, impact))
+	var streak_count := roundi(lerpf(3.0, 12.0, impact))
 	if AppSettings.low_graphics:
-		streak_count = maxi(4, roundi(streak_count * 0.5))
+		streak_count = maxi(2, roundi(streak_count * 0.5))
 
 	var reach := tile_width * lerpf(0.45, 1.55, impact)
 	var streak_length := tile_width * lerpf(0.08, 0.25, impact)

@@ -11,7 +11,6 @@ func _process(delta: float) -> void:
 	pass
 
 func setup(inital_pos: Vector2i, b: TileMapLayer) -> void:
-	sprite.texture = preload("res://sprites/triangle_piece.png")
 
 	vision_range = 4
 	piece_value = 5

@@ -2,7 +2,6 @@ extends TileMapLayer
 class_name Board
 
 @export var camera: Camera2D
-@onready var tilemap = $TileMap
 @onready var capture_feed: VBoxContainer = $"../TurnLayer/CaptureFeed/MarginContainer/FeedContent/FeedEntries"
 @onready var capture_feed_panel: PanelContainer = $"../TurnLayer/CaptureFeed"
 @onready var turn_label: RichTextLabel = $"../TurnLayer/StatMargin/StatContainer/TurnLabel"
@@ -619,7 +618,7 @@ func update_selection_panel_colors(player_id: int = -1) -> void:
 		panel_style = StyleBoxFlat.new()
 		panel_style.set_corner_radius_all(8)
 
-	panel_style.bg_color = Color(tint.darkened(0.8), 0.95)
+	panel_style.bg_color = Color(tint.darkened(0.6), 0.75)
 	panel_style.border_color = Color(tint, 0.8)
 	panel_style.set_border_width_all(2)
 
@@ -704,7 +703,6 @@ func _process(delta: float) -> void:
 		# animate_board()
 
 @onready var pieces_container = $Pieces
-@onready var tilemap_layer = $TileMapLayer
 @export var piece_scene: PackedScene
 @export var core_piece_scene: PackedScene
 @export var eye_piece_scene: PackedScene

@@ -14,7 +14,7 @@ func _process(delta: float) -> void:
 func setup(inital_pos: Vector2i, b: TileMapLayer):
 	super.setup(inital_pos, b)
 
-	sprite.texture = preload("res://sprites/tower1.png")
+	sprite.texture = preload("res://sprites/tower2.png")
 
 	vision_range = 5
 	move_range = 10

@@ -363,6 +363,7 @@ class DataBoard extends RefCounted:
 	var pieces_container: PieceBag = PieceBag.new()
 	var _vision_cache: Dictionary = {}
 	var _line_cache: Dictionary = {}
+	var terrain_routes: Dictionary = {}
 	var _tile_lookup: Dictionary = {}
 	var _cross_line_cache: Dictionary = {}
 
@@ -435,6 +436,7 @@ class DataBoard extends RefCounted:
 	func export_geometry_cache() -> Dictionary:
 		return {
 			"tiles": board_tiles,
+			"terrain_routes": terrain_routes,
 			"walls": wall_cells,
 			"vision": _vision_cache,
 			"lines": _line_cache,
@@ -444,13 +446,20 @@ class DataBoard extends RefCounted:
 	func import_geometry_cache(cache: Dictionary) -> int:
 		if cache.is_empty():
 			return 0
+
 		if cache["tiles"] != board_tiles or cache["walls"] != wall_cells:
 			return 0
 
+		terrain_routes = cache.get("terrain_routes", {})
 		_vision_cache = cache["vision"]
 		_line_cache = cache["lines"]
 		_cross_line_cache = cache["cross_lines"]
-		return _vision_cache.size() + _line_cache.size() + _cross_line_cache.size()
+
+		return (
+			_vision_cache.size()
+			+ _line_cache.size()
+			+ _cross_line_cache.size()
+		)
 
 	func potential_vision(cell: Vector2i, radius: int, direction: int = -1) -> Array[Vector2i]:
 		var key := Vector4i(cell.x, cell.y, radius, direction)

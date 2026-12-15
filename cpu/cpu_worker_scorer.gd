@@ -5,6 +5,7 @@ var chosen_action: Dictionary = {}
 var turn_deadline: int = 0
 var reached_depth_limit: bool = false
 var ponder_hint: Dictionary = {}
+var ponder_depth_limit: int = 0
 var completed_search_depth: int = 0
 
 const CORE_CAPTURE_ENDGAME_PIECES := 3
@@ -101,6 +102,19 @@ func take_turn() -> void:
 		return
 	if board == null or board.current_player != player_number:
 		return
+		# Reuse terrain calculations between workers and turns.
+
+	_route_predecessors = board.terrain_routes.get_or_add(
+		"predecessors", {}
+	)
+
+	_piece_route_distances = board.terrain_routes.get_or_add(
+		"distances", {}
+	)
+
+	_spawn_view_routes = board.terrain_routes.get_or_add(
+		"views", {}
+	)
 
 	var cpu_eye_count := 0
 	for piece: Model.DataPiece in board.player_pieces[player_number - 1]:
@@ -306,16 +320,6 @@ func take_turn() -> void:
 						target != null
 						and not is_move_threatened(destination)
 					)
-					var gains_safe_shot := false
-					if not is_move_threatened(destination):
-						var shots_after := get_moves_from_position(piece, destination)
-						for enemy: Model.DataPiece in board.player_pieces[enemy_player - 1]:
-							var cell := enemy.get_cur_pos()
-							if not board.hasCellInVision(player_number, cell):
-								continue
-							if shots_after.has(cell) and not piece.cur_moves.has(cell):
-								gains_safe_shot = true
-								break
 					if (
 						not target is Model.DataEyePiece
 						and not safe_capture
@@ -460,6 +464,7 @@ func take_turn() -> void:
 	if difficulty >= 4 and not actions.is_empty():
 		var search = TacticalSearch.new()
 		search.ponder_hint = ponder_hint
+		search.ponder_depth_limit = ponder_depth_limit
 		search.cancellation = cancellation
 		search.turn_deadline = turn_deadline
 		var captures_so_far: int = (
@@ -485,6 +490,15 @@ func take_turn() -> void:
 			0.0,
 			1.0
 		)
+
+		if OS.is_debug_build():
+			print(
+				"CPU pre-search ms=",
+				(Time.get_ticks_usec() - cpu_slice_started_us) / 1000.0,
+				" | routes=", _route_predecessors.size(),
+				" | pondering=",
+				cancellation != null and cancellation.record_ponder_depth
+			)
 
 		var searched_action: Dictionary = search.choose(
 			board,

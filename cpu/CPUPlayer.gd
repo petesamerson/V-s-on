@@ -119,6 +119,13 @@ var _ponder_preparing := false
 var _ponder_geometry: Dictionary = {}
 var _ponder_predictions_started := 0
 
+const MAX_PONDER_PREDICTIONS := 4
+
+var _ponder_deadline_ms := 0
+var _ponder_deepening := false
+var _ponder_deepen_index := 0
+var _ponder_candidates: Array[Dictionary] = []
+
 func cancel_search() -> void:
 	_search_cancelled = true
 	if _cancellation != null:
@@ -147,8 +154,22 @@ func start_pondering() -> void:
 
 	_ponder_tried_moves.clear()
 	_ponder_results.clear()
-	_ponder_geometry = {}
 	_ponder_predictions_started = 0
+	_ponder_candidates.clear()
+	_ponder_deepening = false
+	_ponder_deepen_index = 0
+
+	var ponder_budget_ms := 2000
+
+	match difficulty:
+		4:
+			ponder_budget_ms = 2000
+		5:
+			ponder_budget_ms = 5000
+		6:
+			ponder_budget_ms = 10000
+
+	_ponder_deadline_ms = Time.get_ticks_msec() + ponder_budget_ms
 	_ponder_active = true
 	_start_ponder_preparation()
 
@@ -177,7 +198,8 @@ func _process(_delta: float) -> void:
 			return
 		_finish_ponder_job()
 
-	_start_next_ponder_job()
+	if _ponder_active:
+		_start_next_ponder_job()
 
 
 func _start_ponder_preparation() -> void:
@@ -185,6 +207,8 @@ func _start_ponder_preparation() -> void:
 
 	var job := WorkerJob.new()
 	job.prepare(self)
+
+	job.engine.board.import_geometry_cache(_ponder_geometry)
 
 	print(
 		"PROFILE | ponder preparation=",
@@ -209,14 +233,92 @@ func _start_ponder_preparation() -> void:
 	_ponder_thread = thread
 
 func _start_next_ponder_job() -> void:
-	if _ponder_predictions_started >= 2:
+	var remaining_ms := (
+		_ponder_deadline_ms - Time.get_ticks_msec()
+	)
+
+	if remaining_ms < 100:
 		_ponder_active = false
+		print("CPU ponder budget exhausted")
 		return
 
-	var job := WorkerJob.new()
-	job.prepare(self)
+	if _ponder_predictions_started >= MAX_PONDER_PREDICTIONS:
+		_ponder_deepening = true
 
-	job.prediction_attempts = _ponder_tried_moves.duplicate(true)
+	var job := WorkerJob.new()
+
+	if _ponder_deepening:
+		while _ponder_deepen_index < _ponder_candidates.size():
+			var saved: Dictionary = (
+				_ponder_candidates[_ponder_deepen_index]["reply"]
+			)
+
+			if not bool(saved.get("reached_depth_limit", false)):
+				break
+
+			_ponder_deepen_index += 1
+
+		if _ponder_deepen_index >= _ponder_candidates.size():
+			_ponder_active = false
+			print("CPU ponder completed all candidates")
+			return
+
+		var candidate: Dictionary = (
+			_ponder_candidates[_ponder_deepen_index]
+		)
+
+		_ponder_deepen_index += 1
+
+		job.replay_piece_id = candidate["piece_id"]
+		job.replay_destination = candidate["to"]
+		job.expected_ponder_key = candidate["position"]
+		job.resume_reply = candidate["reply"]
+
+		var candidates_left := (
+			_ponder_candidates.size() - _ponder_deepen_index + 1
+		)
+
+		job.budget_override_ms = maxi(
+			1,
+			int(float(remaining_ms) / candidates_left)
+		)
+
+		print(
+			"CPU ponder deepening candidate ",
+			_ponder_deepen_index,
+			" | remaining=", remaining_ms
+		)
+
+	else:
+		job.prediction_attempts = _ponder_tried_moves.duplicate(true)
+
+		var shallow_budget := 1000
+
+		match difficulty:
+			4:
+				shallow_budget = 1000
+			5:
+				shallow_budget = 1500
+			6:
+				shallow_budget = 2000
+
+		job.budget_override_ms = mini(
+			remaining_ms,
+			shallow_budget
+		)
+
+		job.ponder_depth_limit = 2
+
+		print(
+			"CPU ponder prediction ",
+			_ponder_predictions_started + 1,
+			" | remaining=", remaining_ms
+		)
+
+	job.prepare(self)
+	job.ponder_deadline_ms = _ponder_deadline_ms
+
+	job.engine.board.import_geometry_cache(_ponder_geometry)
 
 	_ponder_cancellation = Cancellation.new()
 	_ponder_cancellation.record_ponder_depth = true
@@ -236,7 +338,9 @@ func _start_next_ponder_job() -> void:
 		return
 
 	_ponder_thread = thread
-	_ponder_predictions_started += 1
+
+	if not _ponder_deepening:
+		_ponder_predictions_started += 1
 
 
 func _finish_ponder_job() -> void:
@@ -246,23 +350,34 @@ func _finish_ponder_job() -> void:
 		_ponder_geometry = result
 
 	elif bool(result.get("no_prediction", false)):
-		_ponder_active = false
-		_ponder_predictions_started = 2
+		print(
+			"CPU ponder exhausted predictable moves | candidates=",
+			_ponder_candidates.size()
+		)
+
+		_ponder_deepening = true
+
+		if _ponder_candidates.is_empty():
+			_ponder_active = false
+
+	elif bool(result.get("prediction_changed", false)):
+		print("CPU ponder candidate changed during deepening")
 
 	elif not _ponder_job.predicted_key.is_empty():
 		_ponder_key = _ponder_job.predicted_key
 
 		var piece_id := _ponder_job.predicted_piece_id
 
-		var tried_destinations: Array = (
-			_ponder_tried_moves.get(piece_id, [])
-		)
+		if not _ponder_deepening:
+			var tried_destinations: Array = (
+				_ponder_tried_moves.get(piece_id, [])
+			)
 
-		tried_destinations.append(
-			_ponder_job.predicted_to
-		)
+			tried_destinations.append(
+				_ponder_job.predicted_to
+			)
 
-		_ponder_tried_moves[piece_id] = tried_destinations
+			_ponder_tried_moves[piece_id] = tried_destinations
 
 		var reply := _ponder_cancellation.read_ponder_checkpoint()
 
@@ -273,17 +388,101 @@ func _finish_ponder_job() -> void:
 		):
 			reply = result
 
-		if not reply.is_empty():
-			_ponder_results.append({
+		if not _ponder_deepening:
+			_ponder_candidates.append({
 				"position": _ponder_key,
+				"piece_id": piece_id,
+				"from": _ponder_job.predicted_from,
+				"to": _ponder_job.predicted_to,
 				"reply": reply,
 			})
+
+		if not reply.is_empty():
+			var existing_index := -1
+
+			for i in range(_ponder_results.size()):
+				if _ponder_results[i]["position"] == _ponder_key:
+					existing_index = i
+					break
+
+			var entry := {
+				"position": _ponder_key,
+				"reply": reply,
+			}
+
+			if existing_index == -1:
+				_ponder_results.append(entry)
+			else:
+				var old_reply: Dictionary = (
+					_ponder_results[existing_index]["reply"]
+				)
+
+				if int(reply["completed_search_depth"]) > int(
+					old_reply["completed_search_depth"]
+				):
+					_ponder_results[existing_index] = entry
+
+			print(
+				"CPU ponder saved ",
+				_ponder_job.predicted_from,
+				" -> ",
+				_ponder_job.predicted_to,
+				" | depth=", reply["completed_search_depth"]
+			)
+
+		else:
+			print(
+				"CPU ponder incomplete ",
+				_ponder_job.predicted_from,
+				" -> ",
+				_ponder_job.predicted_to
+			)
 
 	_ponder_preparing = false
 	_ponder_thread = null
 	_ponder_job = null
 	_ponder_cancellation = null
 	_ponder_key = []
+
+func _debug_ponder_matches(actual_key: Array) -> void:
+	var actual: Dictionary = {}
+
+	for row: Array in actual_key.back():
+		actual[row[0]] = row
+
+	for candidate: Dictionary in _ponder_candidates:
+		var id: int = candidate["piece_id"]
+		var predicted: Array = candidate["position"].back()
+
+		var positions := predicted.size() == actual.size()
+		var directions := true
+		var vision := true
+
+		for row: Array in predicted:
+			if not actual.has(row[0]):
+				positions = false
+				continue
+
+			var live: Array = actual[row[0]]
+
+			positions = positions and live[1] == row[1]
+			directions = directions and live[2] == row[2]
+			vision = vision and live[3] == row[3]
+
+		var moved_as_expected: bool = (
+			actual.has(id)
+			and actual[id][1] == candidate["to"]
+		)
+
+		print(
+			"CPU prediction ",
+			candidate["from"], " -> ", candidate["to"],
+			" | destination hit=", moved_as_expected,
+			" | positions=", positions,
+			" | directions=", directions,
+			" | vision=", vision,
+			" | exact=", candidate["position"] == actual_key
+		)
 
 func _collect_pondered_turn(actual_key: Array) -> Dictionary:
 	stop_pondering()
@@ -297,6 +496,9 @@ func _collect_pondered_turn(actual_key: Array) -> Dictionary:
 
 		_finish_ponder_job()
 
+	if OS.is_debug_build() and not _ponder_candidates.is_empty():
+		_debug_ponder_matches(actual_key)
+
 	var reply: Dictionary = {}
 	for entry: Dictionary in _ponder_results:
 		if entry["position"] == actual_key:
@@ -304,9 +506,48 @@ func _collect_pondered_turn(actual_key: Array) -> Dictionary:
 			break
 
 	if not reply.is_empty():
-		print("CPU ponder matched the played move at depth ", reply["completed_search_depth"])
-	elif not _ponder_tried_moves.is_empty():
-		print("CPU ponder had no reusable reply for the played position")
+		print(
+			"CPU PONDER HIT | depth=",
+			reply["completed_search_depth"],
+			" | predictions=", _ponder_candidates.size(),
+			" | usable=", _ponder_results.size()
+		)
+
+	elif _ponder_candidates.is_empty():
+		print("CPU PONDER MISS | no predicted positions")
+
+	elif _ponder_results.is_empty():
+		print("CPU PONDER MISS | no completed search depths")
+
+	else:
+		print(
+			"CPU PONDER MISS | position mismatch",
+			" | predictions=", _ponder_candidates.size(),
+			" | usable=", _ponder_results.size()
+		)
+
+		var fields := [
+			"current player",
+			"promotion countdown",
+			"revive mode",
+			"revive eligibility",
+			"captures",
+			"last capturer",
+			"seen by player",
+			"pieces and vision"
+		]
+
+		for entry: Dictionary in _ponder_results:
+			var predicted: Array = entry["position"]
+			var differences: Array[String] = []
+
+			for i in range(mini(predicted.size(), actual_key.size())):
+				if predicted[i] != actual_key[i]:
+					differences.append(fields[i])
+
+			print("Ponder mismatch fields: ", differences)
+
+	_ponder_candidates.clear()
 
 	_ponder_results.clear()
 	_ponder_tried_moves.clear()
@@ -357,7 +598,6 @@ func take_turn() -> void:
 		return
 
 	var prepared_geometry := _ponder_geometry
-	_ponder_geometry = {}
 
 	var result: Dictionary
 	if bool(pondered.get("reached_depth_limit", false)):
@@ -499,11 +739,14 @@ func _run_turn_worker(job: WorkerJob) -> Dictionary:
 		await get_tree().process_frame
 		if _cpu_thread != thread:
 			return {}
-
 	var result: Dictionary = thread.wait_to_finish()
+
+	_ponder_geometry = job.engine.board.export_geometry_cache()
+
 	_cpu_thread = null
 	_cancellation = null
 	return result
+
 
 func _find_live_cpu_piece(id: int) -> Piece:
 	for node in board.player_pieces[player_number - 1]:

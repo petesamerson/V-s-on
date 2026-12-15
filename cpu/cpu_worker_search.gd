@@ -25,6 +25,7 @@ var action_count: int = 0
 var reached_depth_limit := false
 var branch_limit: int = 8
 var ponder_hint: Dictionary = {}
+var ponder_depth_limit: int = 0
 
 var clones: Dictionary = {}
 var known_cores: Dictionary = {}
@@ -89,6 +90,14 @@ func choose(
 	elif difficulty >= 6:
 		budget_ms = 500
 		max_depth = 6
+
+	var full_depth_limit := max_depth
+
+	if ponder_depth_limit > 0:
+		max_depth = mini(max_depth, ponder_depth_limit)
+
+	var resume_depth := 0
+	var resume_original: Dictionary = {}
 
 	deadline = turn_deadline if turn_deadline > 0 else Time.get_ticks_msec() + budget_ms
 
@@ -209,6 +218,13 @@ func choose(
 				var hinted_action: Dictionary = roots[i]
 				roots.remove_at(i)
 				roots.push_front(hinted_action)
+				resume_depth = clampi(
+					int(ponder_hint.get("completed_search_depth", 0)),
+					0,
+					max_depth
+				)
+
+				resume_original = original
 				print("CPU ponder hint used from depth ", ponder_hint["completed_search_depth"])
 				hint_used = true
 				break
@@ -299,7 +315,19 @@ func choose(
 			)
 		)
 
-	for depth in range(1, max_depth + 1):
+	if resume_depth > 0 and not resume_original.is_empty():
+		best_original = resume_original
+		completed_depth = resume_depth
+
+		print(
+			"CPU resuming search at depth ",
+			resume_depth + 1,
+			" | completed=", resume_depth
+		)
+
+	var first_depth := resume_depth + 1
+
+	for depth in range(first_depth, max_depth + 1):
 
 		if _expired():
 			break
@@ -313,7 +341,7 @@ func choose(
 		regeneration_time_us = 0
 		action_count = 0
 
-		if depth == 2:
+		if depth == maxi(2, first_depth):
 			for i in range(1, lanes):
 				if _expired():
 					break
@@ -422,7 +450,10 @@ func choose(
 		" -> ",
 		roots.size()
 	)
-	reached_depth_limit = completed_depth == max_depth and not timed_out
+	reached_depth_limit = (
+		completed_depth == full_depth_limit
+		and not timed_out
+	)
 
 	for helper in helpers:
 		helper.simulation.dispose()
@@ -1213,7 +1244,6 @@ func _terminal_score() -> float:
 
 	return 0.0
 
-
 func _evaluate() -> float:
 	evaluation_count += 1
 	var terminal: float = _terminal_score()
@@ -1221,8 +1251,11 @@ func _evaluate() -> float:
 	if terminal != 0.0:
 		return terminal
 
-	var score: float = 0.0
+	return _evaluate_nonterminal()
 
+
+func _evaluate_nonterminal() -> float:
+	var score: float = 0.0
 
 	for side in [cpu_player, enemy_player]:
 		var sign_value: float = 1.0 if side == cpu_player else -1.0
@@ -1408,18 +1441,18 @@ func _search_position(
 	key: Array
 ) -> float:
 
-	var terminal := _terminal_score()
-
-	if terminal != 0.0:
-		return terminal
-
 	if depth <= 0:
 		return _search_exchanges(
 			side,
 			alpha,
 			beta,
-			EXCHANGE_EXTENSION_DEPTH
+		EXCHANGE_EXTENSION_DEPTH
 		)
+
+	var terminal := _terminal_score()
+
+	if terminal != 0.0:
+		return terminal
 
 	var actions: Array[Dictionary] = _actions(side)
 
@@ -1493,8 +1526,10 @@ func _search_exchanges(
 	if terminal != 0.0:
 		return terminal
 
+	evaluation_count += 1
+
 	if _expired() or remaining <= 0:
-		return _evaluate()
+		return _evaluate_nonterminal()
 
 	var maximizing: bool = side == cpu_player
 	var core_threatened: bool = _core_threat_count(side) > 0
@@ -1503,7 +1538,7 @@ func _search_exchanges(
 	if core != null and core.power_count == 0:
 		core_threatened = true
 
-	var standing_score: float = _evaluate()
+	var standing_score: float = _evaluate_nonterminal()
 
 	# In a quiet position, the static evaluation is our baseline.
 	# Under a core threat, require an actual response instead.

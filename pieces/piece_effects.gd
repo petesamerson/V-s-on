@@ -129,9 +129,9 @@ func _draw() -> void:
 			Color(powered_color, pulse), 6.0, true
 		)
 
-		draw_move_markers(color)
+		draw_move_markers()
 
-func draw_move_markers(color: Color) -> void:
+func draw_move_markers() -> void:
 	var pulse: float = 0.75 + 0.25 * sin(elapsed * 3.0)
 
 	for cell in piece.cur_moves:
@@ -162,8 +162,28 @@ func draw_move_markers(color: Color) -> void:
 
 		var center: Vector2 = piece.board.map_to_local(cell)
 
-		draw_circle(center, 10.0, Color(color, 0.12))
-		draw_circle(center, 4.0, Color(color, pulse))
+				# Outer white glow
+		draw_circle(center, 22.0, Color(Color.WHITE, 0.06 * pulse))
+		draw_circle(center, 17.0, Color(Color.WHITE, 0.12 * pulse))
+
+		# Glowing outer ring
+		draw_arc(
+			center, 12.0,
+			0.0, TAU, 48,
+			Color(Color.WHITE, 0.25 * pulse),
+			7.0, true
+		)
+
+		# Sharp white ring
+		draw_arc(
+			center, 12.0,
+			0.0, TAU, 48,
+			Color(Color.WHITE, 0.9 + 0.1 * pulse),
+			3.0, true
+		)
+
+		# Bright center
+		draw_circle(center, 5.0, Color.WHITE)
 
 func draw_tile_shimmer(color: Color) -> void:
 	var center := piece.position

@@ -26,6 +26,13 @@ var predicted_to := Vector2i.ZERO
 var prediction_attempts: Dictionary = {}
 var predicted_key: Array = []
 
+var ponder_deadline_ms := 0
+var ponder_depth_limit := 0
+var expected_ponder_key: Array = []
+var resume_reply: Dictionary = {}
+var replay_piece_id := -1
+var replay_destination := Vector2i.ZERO
+
 # Call this on the main thread, before starting compute().
 func prepare(cpu: Node) -> void:
 	var source_board: Variant = cpu.get("board")
@@ -237,6 +244,19 @@ func predict_player_move(tried_moves: Dictionary) -> bool:
 	# Either side may promote automatically on this countdown tick.
 	if data_board.current_player != human_side or engine.promotion_moves_remaining == 1:
 		return false
+	
+	var can_predict := false
+
+	for source: Model.DataPiece in data_board.player_pieces[human_side - 1]:
+		if source is Model.DataCorePiece:
+			continue
+
+		if data_board.hasCellInVision(cpu_side, source.get_cur_pos()):
+			can_predict = true
+			break
+
+	if not can_predict:
+		return false
 
 	data_board.regenerate_all_piece_moves(cpu_side, true)
 
@@ -273,6 +293,12 @@ func predict_player_move(tried_moves: Dictionary) -> bool:
 		var distance_before: int = engine.hex_distance(origin, data_board.board_center)
 
 		for destination: Vector2i in moves:
+			if replay_piece_id >= 0 and (
+				piece.live_id != replay_piece_id
+				or destination != replay_destination
+			):
+				continue
+
 			var tried_destinations: Array = tried_moves.get(piece.live_id, [])
 			if tried_destinations.has(destination):
 				continue
@@ -289,6 +315,12 @@ func predict_player_move(tried_moves: Dictionary) -> bool:
 			var captured := known_targets.get(destination) as Model.DataPiece
 			if captured is Model.DataCorePiece:
 				continue
+
+			if replay_piece_id >= 0:
+				predicted_piece = piece
+				predicted_capture = captured
+				predicted_cell = destination
+				break
 
 			var distance_after: int = engine.hex_distance(destination, data_board.board_center)
 			var score := float(distance_before - distance_after) * 12.0
@@ -357,9 +389,29 @@ func compute_ponder() -> Dictionary:
 
 	if not predict_player_move(prediction_attempts):
 		engine.board.dispose()
+
+		if replay_piece_id >= 0:
+			return {"prediction_changed": true}
+
 		return {"no_prediction": true}
 
 	predicted_key = position_key()
+
+	if not expected_ponder_key.is_empty():
+		if predicted_key != expected_ponder_key:
+			engine.board.dispose()
+			return {"prediction_changed": true}
+
+		engine.ponder_hint = resume_reply
+
+	engine.ponder_depth_limit = ponder_depth_limit
+
+	if (
+		ponder_deadline_ms > 0
+		and Time.get_ticks_msec() >= ponder_deadline_ms
+	):
+		engine.board.dispose()
+		return {"cancelled": true}
 
 	if cancellation.is_cancelled():
 		engine.board.dispose()
@@ -375,7 +427,15 @@ func compute() -> Dictionary:
 	var budget_ms := budgets[clampi(engine.difficulty - 1, 0, 5)]
 	if budget_override_ms > 0:
 		budget_ms = mini(budget_ms, budget_override_ms)
+
 	engine.turn_deadline = started + budget_ms
+
+	if ponder_deadline_ms > 0:
+		engine.turn_deadline = mini(
+			engine.turn_deadline,
+			ponder_deadline_ms
+		)
+
 	engine.cancellation = cancellation
 	engine.take_turn()
 	if cancellation != null and cancellation.is_cancelled():
