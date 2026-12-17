@@ -1,4 +1,5 @@
 extends Camera2D
+signal player_zoomed
 
 
 @export var board: TileMapLayer
@@ -157,6 +158,7 @@ func _zoom_to_point(
 	)
 
 	zoom = Vector2.ONE * new_zoom
+	player_zoomed.emit()
 	force_update_scroll()
 
 	var world_after := (

@@ -60,27 +60,22 @@ func prepare(cpu: Node) -> void:
 		"TriangleEvenPiece.gd": 5.0,
 		"TowerRotatePiece.gd": 3.0,
 	}
-
 	for side in range(2):
 		var reserve: Dictionary = source_board.revive_reserves[side]
+
 		engine.revive_gain[side] = 0.0
-		
-		engine.pickup_eligible[side] = (
-			not engine.pickup_revives
-			or (
-				source_board.has_lost_an_eye(side + 1)
-				and engine.revive_gain[side] > 0.0
-			)
-		)
+		engine.pickup_eligible[side] = not engine.pickup_revives
+
+		# Revive requires this player to have lost an Eye.
+		if not engine.pickup_revives or not source_board.has_lost_an_eye(side + 1):
+			continue
 
 		for kind: String in revive_values:
 			if int(reserve.get(kind, 0)) > 0:
 				engine.revive_gain[side] = float(revive_values[kind]) - 1.0
 				break
 
-		engine.pickup_eligible[side] = (
-			not engine.pickup_revives or engine.revive_gain[side] > 0.0
-		)
+		engine.pickup_eligible[side] = engine.revive_gain[side] > 0.0
 
 	if source_board._promotion_enabled():
 		engine.promotion_moves_remaining = source_board.promotion_turns_remaining
@@ -307,6 +302,7 @@ func predict_player_move(tried_moves: Dictionary) -> bool:
 
 			if (
 				piece is Model.DataHopPiece
+				and engine.pickup_eligible[human_side - 1]
 				and engine.promotion_moves_remaining == 0
 				and engine.promotion_cells.has(destination)
 			):

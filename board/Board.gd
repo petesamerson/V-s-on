@@ -71,6 +71,8 @@ var enemy_promotion_timer: Timer
 signal tutorial_piece_selected(piece: Piece)
 signal tutorial_piece_moved(piece: Piece)
 signal tutorial_turn_completed
+var tutorial_revive_active := false
+var tutorial_tap_filter: Callable
 
 
 # Called when the node enters the scene tree for the first time.
@@ -420,9 +422,9 @@ func create_player_highlight_layers(player_count: int) -> void:
 
 	for i in range(player_count):
 		var player_id := i + 1
-		var dark := GameColors.player_color(player_id).darkened(0.5)
+		var dark := GameColors.player_color(player_id).darkened(0.7)
 		var light := GameColors.powered_color(player_id)
-		var powered_vision_color := dark.lerp(light, 0.18)
+		var powered_vision_color := dark.lerp(light, 0.1)
 
 		player_fills.append(
 			create_highlight_layer("VisionFill%d" % player_id, dark)
@@ -928,7 +930,7 @@ var piece_rotations := {
 	"TowerRotatePiece.gd": -30.0,
 }
 
-var promotion_turns_remaining := PROMOTION_FIRST_TURN - 1
+var promotion_turns_remaining := -1
 var promotion_pending := false
 var revive_icons: Dictionary[Vector2i, Sprite2D] = {}
 var promotion_marker: Sprite2D
@@ -1004,7 +1006,8 @@ func _refresh_revive_action_icon() -> void:
 			icon.queue_free()
 
 func _promotion_enabled() -> bool:
-	return not tutorial_mode and not online_game
+	return not online_game and (not tutorial_mode or tutorial_revive_active)
+
 
 func _refresh_promotion_marker() -> void:
 	if not _promotion_enabled():
@@ -1024,6 +1027,11 @@ func _refresh_promotion_marker() -> void:
 		add_child(promotion_marker)
 
 	_refresh_promotion_display()
+
+	if promotion_marker.material == null:
+		var icon_material := ShaderMaterial.new()
+		icon_material.shader = preload("res://board/promotion_icon.gdshader")
+		promotion_marker.material = icon_material
 
 func _refresh_promotion_display() -> void:
 	if promotion_countdown_label == null:
@@ -1130,7 +1138,7 @@ func _refresh_promotion_tiles() -> void:
 	for cell in cells:
 		if is_walkable_cell(cell) and not visible_core_cells.has(cell):
 			promotion_highlight_layer.set_cell(
-				cell, white_fill_source_id, Vector2i.ZERO
+				cell, white_outline_source_id, Vector2i.ZERO
 			)
 
 func _choose_promotion_source(
@@ -1381,7 +1389,7 @@ func _replace_promoted_piece(old_piece: Piece, kind: String) -> Piece:
 var play_capture: bool = false
 var enemy_captured_this_turn = false
 
-func remove_piece(piece: Piece) -> void:
+func remove_piece(piece: Piece, captured_by: int = current_player) -> void:
 	if is_instance_valid(board_effects):
 		board_effects.play_piece_death(piece)
 	if cpu_player == null or current_player != cpu_player.player_number:
@@ -1390,7 +1398,7 @@ func remove_piece(piece: Piece) -> void:
 	else: 
 		enemy_captured_this_turn = true
 
-	var capturer_index := current_player - 1
+	var capturer_index := captured_by - 1
 
 	var unlocks_revive := (
 		_promotion_enabled()
@@ -1407,8 +1415,12 @@ func remove_piece(piece: Piece) -> void:
 	add_captured_piece_icon(capturer_index, piece)
 
 	if unlocks_revive:
+		if promotion_turns_remaining < 0:
+			promotion_turns_remaining = 0
+
+		_refresh_promotion_marker()
 		_show_revive_unlock(piece.owned_player)
-		_refresh_promotion_display()
+
 
 	_record_revive_loss(piece)
 	player_pieces[piece.owned_player - 1].erase(piece)
@@ -1430,6 +1442,7 @@ func _show_revive_unlock(owner: int) -> void:
 func create_capture_hud() -> void:
 	var hud := VBoxContainer.new()
 	hud.name = "CapturedPiecesHUD"
+	hud.mouse_behavior_recursive = Control.MOUSE_BEHAVIOR_DISABLED
 	hud.add_theme_constant_override("separation", round(8 * ui_scale))
 	stat_container.add_child(hud)
 
@@ -2180,6 +2193,7 @@ func update_visible_enemy_core_highlights(viewer: int) -> void:
 	enemy_core.update_piece_color()
 
 var cached_power_lines: Dictionary = {}
+var power_line_material := ShaderMaterial.new()
 
 func set_cached_power_line(
 	key: String,
@@ -2192,8 +2206,14 @@ func set_cached_power_line(
 	var line := cached_power_lines.get(key) as Line2D
 
 	if line == null:
+		if power_line_material.shader == null:
+			power_line_material.shader = preload("res://board/power_line.gdshader")
+
 		line = Line2D.new()
+		line.texture_mode = Line2D.LINE_TEXTURE_STRETCH
+		line.material = power_line_material
 		line.z_index = 3
+
 		add_child(line)
 		cached_power_lines[key] = line
 
@@ -2203,7 +2223,6 @@ func set_cached_power_line(
 	line.points = PackedVector2Array([start, finish])
 	line.width = width
 	line.default_color = line_color
-
 
 func remove_cached_power_line(key: String) -> void:
 	var line := cached_power_lines.get(key) as Line2D
@@ -2703,6 +2722,10 @@ func handle_touch_tap(screen_position: Vector2) -> void:
 		return
 	
 	var revive_cell := screen_to_board_cell(screen_position)
+	if tutorial_mode and tutorial_tap_filter.is_valid():
+		if not tutorial_tap_filter.call(revive_cell):
+			return
+
 	var icon := revive_icons.get(revive_cell) as Sprite2D
 	if is_instance_valid(icon) and icon.is_visible_in_tree():
 		var icon_point := icon.make_canvas_position_local(screen_position)
@@ -3559,7 +3582,6 @@ func restore_offline_checkpoint(data: Dictionary) -> bool:
 					if count > 0:
 						revive_reserves[side][kind] = count
 
-	_refresh_promotion_marker()
 
 	for child in pieces_container.get_children():
 		pieces_container.remove_child(child)
@@ -3629,6 +3651,13 @@ func restore_offline_checkpoint(data: Dictionary) -> bool:
 			icon.tooltip_text = str(record.get("name", ""))
 			capture_rows[side].add_child(icon)
 
+	if not use_legacy_promotions:
+		if not has_lost_an_eye(1) and not has_lost_an_eye(2):
+			promotion_turns_remaining = -1
+		elif not promotion_has_been_claimed:
+			promotion_turns_remaining = 0
+
+	_refresh_promotion_marker()
 	_refresh_capture_row_for_revives(1)
 	_refresh_capture_row_for_revives(2)
 
