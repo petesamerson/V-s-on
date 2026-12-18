@@ -65,7 +65,10 @@ func _ready() -> void:
 	continue_game_button.disabled = OfflineSave.read_match().is_empty()
 	continue_game_button.pressed.connect(_on_continue_game_pressed)
 
+	NetworkManager.resume_loaded.connect(_resume_online_board)
 	NetworkManager.room_created.connect(_on_room_created)
+	if not NetworkManager.saved_room().is_empty():
+		call_deferred("_offer_resume")
 	NetworkManager.room_joined.connect(_on_room_joined)
 	NetworkManager.opponent_joined.connect(_on_opponent_joined)
 	NetworkManager.network_error.connect(_on_network_error)
@@ -427,6 +430,54 @@ func scale_text_tree(node: Node, factor: float) -> void:
 	for child in node.get_children():
 		scale_text_tree(child, factor)
 
+var resume_dialog: ConfirmationDialog
+
+func _offer_resume() -> void:
+	if is_instance_valid(resume_dialog):
+		return
+
+	var code := NetworkManager.saved_room()
+
+	if code.is_empty():
+		return
+
+	resume_dialog = ConfirmationDialog.new()
+
+	resume_dialog.title = "Resume Online Game?"
+	resume_dialog.dialog_text = (
+		"An unfinished online game was found.\n\n"
+		+ "Room: " + code
+		+ "\n\nWould you like to reconnect?"
+	)
+
+	resume_dialog.ok_button_text = "Resume"
+	resume_dialog.cancel_button_text = "Later"
+
+	add_child(resume_dialog)
+
+	resume_dialog.confirmed.connect(
+		NetworkManager.resume_online
+	)
+
+	resume_dialog.close_requested.connect(
+		NetworkManager.dismiss_online_save
+	)
+
+	resume_dialog.popup_centered()
+
+func _resume_online_board(settings: Dictionary, side: int) -> void:
+	var chosen := str(settings.get("map_id",""))
+	var count := get_map_spawn_count(chosen)
+	var a := int(settings.spawn1)
+	var b := int(settings.spawn2)
+	if count < 2 or a < 0 or b < 0 or a >= count or b >= count or a == b:
+		NetworkManager.leave_room()
+		_on_network_error("Saved map is unavailable.")
+		return
+	for i in range(2):
+		GameColors.set_player_color(i+1,int(settings.colors[i]))
+	_start_online_game(side,a,b,chosen)
+
 func _on_online_play_pressed() -> void:
 	multiplayer_settings.visible = true
 
@@ -493,6 +544,12 @@ func _on_opponent_joined() -> void:
 	_start_online_game(1, spawn1, spawn2, selected_map_id)
 
 func _on_network_error(message: String) -> void:
+	if not host_code_container.visible and not join_code_container.visible:
+		var notice := AcceptDialog.new()
+		notice.dialog_text = message
+		add_child(notice)
+		notice.popup_centered()
+		return
 	if host_code_container.visible:
 		host_status_label.text = message
 	elif join_code_container.visible:

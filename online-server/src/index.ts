@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import path from "path/win32";
+import { openRoom, receive, disconnected, expireRoom } from "./recovery.mjs";
+const RECOVERY = /^\/recover\/(\d{6})\/(create|join|resume)$/;
 
 // const ROOM_PATH = /^\/ws\/([A-HJ-NP-Z2-9]{6})\/(create|join)$/i;
 const ROOM_PATH = /^\/ws\/(\d{6})\/(create|join)$/;
@@ -16,6 +17,8 @@ export class MyDurableObject extends DurableObject<Env> {
       return new Response("A WebSocket connection is required.", { status: 426 });
     }
 
+    const recovery = path.match(RECOVERY);
+    if (recovery) return openRoom(this.ctx, recovery[2]);
     const match = new URL(request.url).pathname.match(ROOM_PATH);
     if (!match) {
       return new Response("Invalid room path.", { status: 400 });
@@ -109,7 +112,14 @@ export class MyDurableObject extends DurableObject<Env> {
 
     return Response.json(counts, { headers });
   }
-  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+  alarm() { return expireRoom(this.ctx); }
+
+  webSocketError(ws: WebSocket, _error: unknown) {
+    if (ws.deserializeAttachment()?.v2) return disconnected(this.ctx, ws);
+  }
+
+  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void | Promise<void> {
+    if (ws.deserializeAttachment()?.v2) return receive(this.ctx, ws, message);
     if (typeof message !== "string" || message.length > 16_384) {
       ws.close(1009, "Invalid or oversized message.");
       return;
@@ -153,7 +163,8 @@ export class MyDurableObject extends DurableObject<Env> {
     _code: number,
     _reason: string,
     _wasClean: boolean
-  ): void {
+  ): void | Promise<void> {
+    if (ws.deserializeAttachment()?.v2) return disconnected(this.ctx, ws);
     for (const opponent of this.ctx.getWebSockets()) {
       if (opponent !== ws && opponent.readyState === WebSocket.OPEN) {
         this.sendJson(opponent, { type: "opponent_disconnected" });
@@ -194,6 +205,8 @@ export default {
       return new Response("V!s!on room server is ready.");
     }
 
+    const recovery = url.pathname.match(RECOVERY);
+    if (recovery) return env.MY_DURABLE_OBJECT.getByName("recovery:" + recovery[1]).fetch(request);
     const match = url.pathname.match(ROOM_PATH);
     if (!match) {
       return new Response(

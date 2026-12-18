@@ -151,7 +151,7 @@ func inspect_enemy_piece() -> bool:
 func can_control_piece() -> bool:
 	if board == null or board.cpu_turn_in_progress:
 		return false
-	if board.online_game and board.online_disconnected:
+	if board.online_game and (board.online_disconnected or not NetworkManager.playing):
 		return false	
 	if owned_player != board.current_player:
 		return false
@@ -349,15 +349,10 @@ func handle_move_input_event(event):
 
 		draw_vision_change()
 
-		if(moved):
+		if moved:
 			if board.tutorial_mode:
 				board.tutorial_piece_moved.emit(self)
-			if board.online_game and owned_player == board.local_player:
-				NetworkManager.send_game_message({
-					"action": "move",
-					"from": [from_cell.x, from_cell.y],
-					"to": [cell.x, cell.y]
-				})
+
 			end_turn()
 
 func move_piece(move: Vector2i):
@@ -373,18 +368,21 @@ func move_piece(move: Vector2i):
 	position = board.map_to_local(move)
 
 	# Animate the sprite toward its new logical position.
-	if movement_tween != null and movement_tween.is_valid():
-		movement_tween.kill()
+	if board.replaying_online:
+		sprite.position = sprite_rest_position
+	else:
+		if movement_tween != null and movement_tween.is_valid():
+			movement_tween.kill()
 
-	sprite.position = visual_position - position
+		sprite.position = visual_position - position
 
-	movement_tween = create_tween()
-	movement_tween.tween_property(
-		sprite,
-		"position",
-		sprite_rest_position,
-		0.24
-	).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+		movement_tween = create_tween()
+		movement_tween.tween_property(
+			sprite,
+			"position",
+			sprite_rest_position,
+			0.24
+		).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
 
 	var enemy_player = 1
 	if board.current_player == 1:
@@ -395,14 +393,14 @@ func move_piece(move: Vector2i):
 		enemy_player
 	)
 
-	if is_instance_valid(board.board_effects):
+	if not board.replaying_online and is_instance_valid(board.board_effects):
 		board.board_effects.record_move(
 			previous_position,
 			position,
 			owned_player
 		)
 
-	if is_instance_valid(effects):
+	if not board.replaying_online and is_instance_valid(effects):
 		effects.add_move(
 			previous_position,
 			position,
@@ -414,7 +412,8 @@ func move_piece(move: Vector2i):
 		] = get_instance_id()
 
 		board.score_capture(self, enemy_piece)
-		board.add_capture_feed_entry(self, enemy_piece)
+		if not board.replaying_online:
+			board.add_capture_feed_entry(self, enemy_piece)
 		board.remove_piece(enemy_piece)
 
 		for i in range(cur_moves.size()):

@@ -136,6 +136,7 @@ func _ready() -> void:
 
 	if online_game:
 		NetworkManager.game_message_received.connect(_on_network_game_message)
+		NetworkManager.recovery_status.connect(_on_recovery_status)
 		NetworkManager.opponent_disconnected.connect(_on_opponent_disconnected)
 		NetworkManager.connection_closed.connect(_on_connection_closed)
 		NetworkManager.network_error.connect(_on_online_network_error)
@@ -558,6 +559,9 @@ func display_winner(winner):
 		return
 
 	match_winner = winner
+
+	if online_game:
+		NetworkManager.dismiss_online_save()
 	if not tutorial_mode:
 		var side := int(winner) - 1
 		var speed_bonus := 0
@@ -779,6 +783,13 @@ func spawn_all_pieces():
 	if not tutorial_mode:
 		score_discoveries()
 
+	if online_game:
+		if not _restore_online_actions():
+			_end_disconnected_match("Saved moves do not match this version of the board.")
+			return
+		update_turn_text()
+		_on_recovery_status(NetworkManager.playing)
+		NetworkManager.board_loaded()
 	update_core_power()
 	board_effects.play_setup()
 	save_offline_checkpoint()
@@ -1006,7 +1017,7 @@ func _refresh_revive_action_icon() -> void:
 			icon.queue_free()
 
 func _promotion_enabled() -> bool:
-	return not online_game and (not tutorial_mode or tutorial_revive_active)
+	return not tutorial_mode or tutorial_revive_active
 
 
 func _refresh_promotion_marker() -> void:
@@ -1302,6 +1313,12 @@ func _choose_promotion(
 	add_child(picker)
 
 	var panel := PanelContainer.new()
+
+	panel.add_theme_stylebox_override(
+		"panel",
+		StyleBoxEmpty.new()
+	)
+
 	picker.add_child(panel)
 	panel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
@@ -1341,8 +1358,30 @@ func _choose_promotion(
 		icon.pivot_offset = Vector2.ONE *( icon_side * 0.5)
 		icon.rotation_degrees = piece_rotations.get(kind, 0.0)
 
-	var picker_size := Vector2i(panel.get_combined_minimum_size().ceil())
-	picker_size.x = maxi(picker_size.x, roundi(240 * picker_scale))
+	var picker_size := Vector2i(
+		panel.get_combined_minimum_size().ceil()
+	)
+
+	var title_font := picker.get_theme_font("title_font", "Window")
+	var title_size := picker.get_theme_font_size("title_font_size", "Window")
+
+	var title_width := title_font.get_string_size(
+		picker.title,
+		HORIZONTAL_ALIGNMENT_LEFT,
+		-1,
+		title_size
+	).x
+
+	picker_size.x = maxi(
+		picker_size.x,
+		ceili(title_width + 120.0)
+	)
+
+	picker_size.x = maxi(
+		picker_size.x,
+		roundi(340 * picker_scale)
+	)
+
 	picker.popup_centered(picker_size)
 	(choices.get_child(0) as Button).grab_focus()
 
@@ -1390,9 +1429,11 @@ var play_capture: bool = false
 var enemy_captured_this_turn = false
 
 func remove_piece(piece: Piece, captured_by: int = current_player) -> void:
-	if is_instance_valid(board_effects):
+	if not replaying_online and is_instance_valid(board_effects):
 		board_effects.play_piece_death(piece)
-	if cpu_player == null or current_player != cpu_player.player_number:
+	if replaying_online:
+		pass
+	elif cpu_player == null or current_player != cpu_player.player_number:
 		play_capture = true
 		queue_game_sound(PLAYER_CAPTURE_SOUND, true)
 	else: 
@@ -1419,7 +1460,9 @@ func remove_piece(piece: Piece, captured_by: int = current_player) -> void:
 			promotion_turns_remaining = 0
 
 		_refresh_promotion_marker()
-		_show_revive_unlock(piece.owned_player)
+
+		if not replaying_online:
+			_show_revive_unlock(piece.owned_player)
 
 
 	_record_revive_loss(piece)
@@ -1561,51 +1604,126 @@ func _spend_move_on_revive(flake: Piece) -> bool:
 	if not _can_revive_now(flake):
 		return false
 
-	record_scoring_move(flake.owned_player)
-	var replacement: Piece = await _apply_revive(flake)
-	await end_turn(replacement, true)
-	return true
+	if online_game and flake.owned_player != local_player:
+		return false
 
+	var origin := flake.get_cur_pos()
+	var owner := flake.owned_player
+
+	var replacement: Piece = await _apply_revive(flake)
+
+	if not is_instance_valid(replacement):
+		return false
+
+	record_scoring_move(owner)
+
+	if online_game:
+		var kind: String = replacement.get_script().resource_path.get_file()
+
+		NetworkManager.send_game_message({
+			"action": "revive",
+			"from": [origin.x, origin.y],
+			"kind": kind
+		})
+
+	await end_turn(replacement, true)
+
+	return true
 
 func _apply_revive(flake: Piece) -> Piece:
 	var owner := flake.owned_player
 	var reserve: Dictionary = revive_reserves[owner - 1]
 	var choices: Array[String] = []
+
 	for kind: String in PROMOTION_CHOICES:
 		if kind != "HopPiece.gd" and int(reserve.get(kind, 0)) > 0:
 			choices.append(kind)
+
+	if choices.is_empty():
+		return null
 
 	promotion_pending = true
 	_refresh_revive_action_icon()
 
 	var cpu_claimed := (
-		is_instance_valid(cpu_player) and owner == cpu_player.player_number
+		is_instance_valid(cpu_player)
+		and owner == cpu_player.player_number
 	)
+
 	var kind := choices[0]
+
 	if not cpu_claimed and choices.size() > 1:
-		kind = await _choose_promotion("HopPiece.gd", owner, choices)
+		kind = await _choose_promotion(
+			"HopPiece.gd",
+			owner,
+			choices
+		)
+
+	promotion_pending = false
+
+	if online_game and (
+		online_disconnected
+		or not NetworkManager.playing
+	):
+		_end_disconnected_match(
+			"Connection interrupted during revive. Resume to synchronize."
+		)
+		return null
+
+	return _commit_revive(flake, kind)
+
+
+func _commit_revive(flake: Piece, kind: String) -> Piece:
+	if not _can_revive_now(flake):
+		return null
+
+	if not PROMOTION_CHOICES.has(kind):
+		return null
+
+	if kind == "HopPiece.gd":
+		return null
+
+	var owner := flake.owned_player
+	var reserve: Dictionary = revive_reserves[owner - 1]
+
+	if int(reserve.get(kind, 0)) <= 0:
+		return null
+
+	promotion_pending = true
 
 	var source_id := flake.get_instance_id()
 	var replacement := _replace_promoted_piece(flake, kind)
 
 	reserve[kind] = int(reserve[kind]) - 1
+
 	if int(reserve[kind]) == 0:
 		reserve.erase(kind)
 
+	var cpu_claimed := (
+		is_instance_valid(cpu_player)
+		and owner == cpu_player.player_number
+	)
+
 	if cpu_claimed:
 		cpu_player.last_moved_piece = replacement
+
 		for record: Dictionary in cpu_player.recent_moves:
 			if int(record.get("id", -1)) == source_id:
 				record["id"] = replacement.get_instance_id()
 
 	_refresh_capture_row_for_revives(owner)
+
 	promotion_has_been_claimed = true
 	promotion_turns_remaining = PROMOTION_RESPAWN_TURNS
+
 	_refresh_promotion_marker()
 	deselect_all_pieces()
+
 	promotion_pending = false
+	_refresh_revive_action_icon()
 
 	return replacement
+
 
 func _show_enemy_promotion(owner: int) -> void:
 	if enemy_promotion_label == null:
@@ -2380,6 +2498,17 @@ func deselect_all_pieces(
 func end_turn(movedPiece: Piece, spent_move_on_revive: bool = false) -> void:
 	if online_disconnected:
 		return
+
+	var send_online_move := (
+		online_game
+		and current_player == local_player
+		and not spent_move_on_revive
+		and not replaying_online
+	)
+
+	var original_piece_id := movedPiece.get_instance_id()
+	var online_origin := movedPiece.last_move_origin
+	var online_destination := movedPiece.get_cur_pos()
 	if tutorial_mode:
 		clear_captures()
 		deselect_all_pieces()
@@ -2425,12 +2554,42 @@ func end_turn(movedPiece: Piece, spent_move_on_revive: bool = false) -> void:
 						)
 						accept_revive = is_instance_valid(selected)
 						promotion_pending = false
-
 					if accept_revive:
 						movedPiece = await _apply_revive(movedPiece)
 
+						if not is_instance_valid(movedPiece):
+							return
+
+	if send_online_move:
+		if online_disconnected or not NetworkManager.playing:
+			_end_disconnected_match(
+				"Connection interrupted. Resume to synchronize."
+			)
+			return
+
+		var payload := {
+			"action": "move",
+			"from": [
+				online_origin.x,
+				online_origin.y
+			],
+			"to": [
+				online_destination.x,
+				online_destination.y
+			]
+		}
+
+		# The original Flake was replaced during this move.
+		if movedPiece.get_instance_id() != original_piece_id:
+			payload["action"] = "revive"
+			payload["kind"] = movedPiece.get_script().resource_path.get_file()
+
+		NetworkManager.send_game_message(payload)
+
 	score_discoveries()
 	score_core_threats(current_player)
+	_refresh_score_text()
+
 	_refresh_score_text()
 
 	if not online_game:
@@ -2599,7 +2758,7 @@ func update_move_camera(movedPiece: Piece):
 
 	if online_game:
 		if movedPiece.owned_player == local_player or movedPiece.visible:
-			await camera.zoom_to_global_position(
+			camera.zoom_to_global_position(
 				movedPiece.global_position,
 				camera.zoom.x,
 				camera_sequence
@@ -2705,6 +2864,8 @@ func screen_to_board_cell(screen_position: Vector2) -> Vector2i:
 
 func handle_touch_tap(screen_position: Vector2) -> void:
 	if not game_setup_complete:
+		return
+	if online_game and not NetworkManager.playing:
 		return
 	if online_disconnected or match_winner != 0:
 		return
@@ -3704,47 +3865,273 @@ func restore_offline_checkpoint(data: Dictionary) -> bool:
 
 	return true
 
-func _on_network_game_message(payload: Variant, from_player: int) -> void:
+var replaying_online := false
+var waiting_online: AcceptDialog
+
+func _on_recovery_status(active: bool) -> void:
+	if not game_setup_complete or online_disconnected or match_winner != 0:
+		return
+	if active:
+		if is_instance_valid(waiting_online):
+			waiting_online.hide()
+		return
+	deselect_all_pieces()
+	if not is_instance_valid(waiting_online):
+		waiting_online = AcceptDialog.new()
+		waiting_online.title = "Game paused"
+		waiting_online.dialog_text = "Waiting for your opponent to reconnect.\n You can also return to the menu and resume later."
+		waiting_online.ok_button_text = "Return to Menu"
+		waiting_online.exclusive = true
+		add_child(waiting_online)
+		waiting_online.confirmed.connect(_return_from_disconnected_match)
+		waiting_online.close_requested.connect(_return_from_disconnected_match)
+	if not waiting_online.visible:
+		waiting_online.popup_centered()
+
+func _restore_online_actions() -> bool:
+	replaying_online = true
+	for event in NetworkManager.replay_events:
+		if not _restore_action(event):
+			replaying_online = false
+			return false
+	NetworkManager.replay_events.clear()
+	replaying_online = false
+	update_all_piece_vision()
+	_refresh_score_text()
+	update_all_core_power_counts()
+	var winner := determine_winner()
+	if winner != 0:
+		display_winner(winner)
+	return true
+
+func _restore_action(event: Dictionary) -> bool:
+	var owner := int(event.from_player)
+
+	if owner != current_player:
+		return false
+
+	var p: Dictionary = event.payload
+
+	if p.action == "rotate":
+		var origin := Vector2i(
+			int(p.from[0]),
+			int(p.from[1])
+		)
+
+		var piece := get_enemy_piece_at_cell(origin, owner)
+
+		if not piece is TowerRotatePiece:
+			return false
+
+		var tower := piece as TowerRotatePiece
+
+		tower.cur_direction = int(p.direction)
+		tower.update_sprite_rotation()
+		tower.draw_vision_change()
+
+		update_all_piece_vision()
+		return true
+
+	if p.action != "move" and p.action != "revive":
+		return false
+
+	var result := _apply_online_action(p, owner)
+
+	if not is_instance_valid(result):
+		return false
+
+	score_discoveries()
+	score_core_threats(current_player)
+
+	if player_last_moves.size() < 2:
+		player_last_moves.append(result)
+	else:
+		player_last_moves[current_player - 1] = result
+
+	current_player = 3 - current_player
+
+	update_all_piece_vision()
+	update_all_core_power_counts()
+
+	return true
+
+
+func _apply_online_action(
+	payload: Dictionary,
+	owner: int
+) -> Piece:
+	if owner != current_player:
+		return null
+
+	var origin_data: Variant = payload.get("from", [])
+
+	if not origin_data is Array or origin_data.size() != 2:
+		return null
+
+	var origin := Vector2i(
+		int(origin_data[0]),
+		int(origin_data[1])
+	)
+
+	if not cell_in_board(origin):
+		return null
+
+	var piece := get_enemy_piece_at_cell(origin, owner)
+
+	if not is_instance_valid(piece):
+		return null
+
+	var action := str(payload.get("action", ""))
+
+	if action != "move" and action != "revive":
+		return null
+
+	var is_revive := action == "revive"
+	var has_movement := payload.has("to")
+
+	if not has_movement and not is_revive:
+		return null
+
+	var kind := str(payload.get("kind", ""))
+
+	if is_revive:
+		if not piece is HopPiece:
+			return null
+
+		if not has_lost_an_eye(owner):
+			return null
+
+		if promotion_turns_remaining != 0:
+			return null
+
+		if not PROMOTION_CHOICES.has(kind):
+			return null
+
+		if kind == "HopPiece.gd":
+			return null
+
+		var reserve: Dictionary = revive_reserves[owner - 1]
+
+		if int(reserve.get(kind, 0)) <= 0:
+			return null
+
+	if has_movement:
+		var target_data: Variant = payload.get("to", [])
+
+		if not target_data is Array or target_data.size() != 2:
+			return null
+
+		var target := Vector2i(
+			int(target_data[0]),
+			int(target_data[1])
+		)
+
+		if not cell_in_board(target):
+			return null
+
+		if not is_walkable_cell(target):
+			return null
+
+		if friendlyPieceExistsAtCell(owner, target):
+			return null
+
+		if is_revive:
+			var zone := get_surrounding_cells(board_center)
+			zone.append(board_center)
+
+			if zone.has(origin):
+				return null
+
+			if not zone.has(target):
+				return null
+
+			var flake := piece as HopPiece
+
+			if not flake.generate_possible_moves(origin).has(target):
+				return null
+
+		piece.move_piece(target)
+		piece.draw_vision_change()
+
+	else:
+		if not _can_revive_now(piece):
+			return null
+
+		record_scoring_move(owner)
+
+	if is_revive:
+		return _commit_revive(piece, kind)
+
+	if promotion_turns_remaining > 0:
+		promotion_turns_remaining -= 1
+		_refresh_promotion_marker()
+
+	return piece
+
+func _on_network_game_message(
+	payload: Variant,
+	from_player: int
+) -> void:
 	if online_disconnected:
 		return
-	if not online_game or typeof(payload) != TYPE_DICTIONARY:
-		return
-	if from_player == local_player or from_player != current_player:
+
+	if not online_game or not payload is Dictionary:
 		return
 
-	var from_data: Variant = payload.get("from", [])
-	if typeof(from_data) != TYPE_ARRAY or from_data.size() != 2:
+	if from_player == local_player:
 		return
 
-	var from_cell := Vector2i(int(from_data[0]), int(from_data[1]))
-	if not cell_in_board(from_cell):
-		return
-
-	var piece := get_enemy_piece_at_cell(from_cell, from_player)
-	if piece == null:
+	if from_player != current_player:
+		_end_disconnected_match(
+			"Move arrived during a turn transition. Resume to synchronize."
+		)
 		return
 
 	match payload.get("action", ""):
-		"move":
-			var to_data: Variant = payload.get("to", [])
-			if typeof(to_data) != TYPE_ARRAY or to_data.size() != 2:
+		"move", "revive":
+			var result := _apply_online_action(
+				payload,
+				from_player
+			)
+
+			if not is_instance_valid(result):
+				_end_disconnected_match(
+					"Invalid online move or revive. Resume to synchronize."
+				)
 				return
 
-			var to_cell := Vector2i(int(to_data[0]), int(to_data[1]))
-			if not cell_in_board(to_cell):
-				return
-
-			piece.make_cpu_move(to_cell)
+			# The revive and cooldown were already processed.
+			await end_turn(result, true)
 
 		"rotate":
+			var from_data: Variant = payload.get("from", [])
+
+			if not from_data is Array or from_data.size() != 2:
+				return
+
+			var from_cell := Vector2i(
+				int(from_data[0]),
+				int(from_data[1])
+			)
+
+			if not cell_in_board(from_cell):
+				return
+
+			var piece := get_enemy_piece_at_cell(
+				from_cell,
+				from_player
+			)
+
 			if not piece is TowerRotatePiece:
 				return
 
 			var direction := int(payload.get("direction", -1))
+
 			if direction < 0 or direction > 5:
 				return
 
 			var tower := piece as TowerRotatePiece
+
 			tower.cur_direction = direction
 			tower.update_sprite_rotation()
 			tower.draw_vision_change()
@@ -3758,7 +4145,7 @@ func _on_opponent_disconnected() -> void:
 
 func _on_connection_closed() -> void:
 	_end_disconnected_match(
-		"The connection to the server was lost.\nThis match cannot continue."
+		"Connection lost. Return to the menu and resume the online game."
 	)
 
 
@@ -3776,6 +4163,12 @@ func _end_disconnected_match(
 		return
 
 	online_disconnected = true
+
+	if is_instance_valid(waiting_online):
+		waiting_online.hide()
+		waiting_online.queue_free()
+		waiting_online = null
+
 	camera.interrupt_auto_camera()
 	deselect_all_pieces()
 	clear_captures()
@@ -3817,7 +4210,7 @@ func _return_from_disconnected_match() -> void:
 	NetworkManager.leave_room()
 	get_tree().call_deferred(
 		"change_scene_to_file",
-		"res://main_menu.tscn"
+		"res://menus/main_menu.tscn"
 	)
 
 func _on_stay_button_pressed() -> void:

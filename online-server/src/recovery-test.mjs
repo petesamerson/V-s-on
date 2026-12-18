@@ -1,0 +1,57 @@
+import { apply } from "./recovery.mjs";
+const db = new Map();
+const clone = x => x === undefined ? x : JSON.parse(JSON.stringify(x));
+const tx = {get:k=>clone(db.get(k)), put:(k,v)=>db.set(k,clone(v)),setAlarm:n=>db.set("alarm",n)};
+let now=500, checks=0;
+function check(v) { if(!v) throw Error("check "+(checks+1)); checks++; }
+async function reject(p) { let refused=false; try { await p; } catch {refused=true;} check(refused); }
+const run=(s,m)=>apply(tx,s,m,now);
+async function login(action,hash,session) {
+  const seat={action,hash,session};
+  return {...seat,...await run(seat,{type:"hello"})};
+}
+const a=await login("create","first","a");
+const b=await login("join","second","b");
+check(a.player===1 && b.player===2);
+await reject(login("join","third","c"));
+await reject(login("resume","wrong","d"));
+const ready=(s,seq)=>run(s,{type:"ready",seq});
+const post=(s,seq,payload)=>run(s,{type:"game_message",seq,payload});
+const start={action:"start_game",map_id:"classic",spawn1:0,spawn2:2,colors:[0,1]};
+const rot={action:"rotate",from:[0,0],direction:4};
+const move={action:"move",from:[1,1],to:[2,2]};
+await ready(a,0);
+await reject(post(a,1,start));
+check((await ready(b,0)).type==="both_ready");
+await post(a,1,start);
+await post(a,2,rot);
+check(db.get("room").turn===1);
+await reject(post(b,3,move));
+await reject(post(a,4,move));
+await post(a,3,move);
+check(db.get("room").turn===2);
+check((await post(a,3,move)).type==="ack");
+await reject(post(a,3,rot));
+await run(a,{type:"gone"});
+await reject(post(b,4,move));
+const c=await login("resume","first","c");
+await reject(run(a,{type:"gone"}));
+const history=await run(c,{type:"history",after:0});
+check(history.events.length===3 && history.events[1].payload.direction===4);
+check(!JSON.stringify(history).includes("first"));
+await reject(ready(c,2));
+check((await ready(c,3)).type==="both_ready");
+for(let n=4;n<=40;n++) await post(b,n,rot);
+await run(c,{type:"gone"});
+await run(b,{type:"gone"});
+const d=await login("resume","first","d");
+const e=await login("resume","second","e");
+check((await run(d,{type:"history",after:0})).events.length===32);
+check((await run(e,{type:"history",after:32})).events.length===8);
+await ready(d,40);
+await ready(e,40);
+await post(e,41,move);
+check(db.get("room").turn===1);
+now+=86400001;
+await reject(login("resume","first","f"));
+console.log(checks+" checks passed");

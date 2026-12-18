@@ -27,6 +27,7 @@ NetworkManager="*res://network_manger.gd"
 AppSettings="*res://app_settings.gd"
 OfflineSave="*res://offline_save.gd"
 AndroidCorners="*res://utils/android_corners.gd"
+WindowStyle="*uid://c1ekisobfjnfw"
 
 [display]
 
